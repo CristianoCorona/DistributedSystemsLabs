@@ -63,14 +63,14 @@ func Worker(mapf func(string, string) []KeyValue,
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(MapTask, reply.TaskID)
+			reportTask(MapTask, reply.TaskID, reply.Attempt)
 
 		case ReduceTask:
 			if err := doReduce(reply, reducef, dir); err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(ReduceTask, reply.TaskID)
+			reportTask(ReduceTask, reply.TaskID, reply.Attempt)
 
 		case WaitTask:
 			// Nothing to do yet (for example, the last map tasks are still
@@ -250,8 +250,8 @@ func reduceHelper (name string) ([]KeyValue, error) {
 // reportTask tells the coordinator that a task is finished. If the call fails,
 // the coordinator has probably exited; the next RequestTask will notice that
 // and end the worker.
-func reportTask(taskType TaskType, taskID int) {
-	args := ReportTaskArgs{Type: taskType, TaskID: taskID}
+func reportTask(taskType TaskType, taskID int, attempt int) {
+	args := ReportTaskArgs{Type: taskType, TaskID: taskID, Attempt: attempt}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
 }
