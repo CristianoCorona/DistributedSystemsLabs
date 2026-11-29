@@ -9,6 +9,7 @@ are meaningful.
 | Layer | Where | What it covers | Speed |
 |---|---|---|---|
 | Unit tests | `src/mr/coordinator_test.go` | the coordinator's scheduling logic, with a fake clock and no RPC | ~1 s |
+| Unit tests | `src/mr/rpc_test.go` | the choice between the UNIX socket and TCP (`MR_COORDINATOR`) | < 1 s |
 | Unit tests | `src/mr/worker_test.go` | the worker's file handling, in temporary directories | < 1 s |
 | End-to-end tests | `src/main/test-mr.sh` (from the lab) | real processes, plugins and files: output correctness, parallelism, crashes | minutes |
 
@@ -35,18 +36,59 @@ From `lab02/`:
 | The job is done only when every task is done | `TestFullJobSequence`, `TestDoneWithNoReduceTasks` |
 | Without failures each task is assigned exactly once, under concurrency | `TestConcurrentWorkersRunEachTaskOnce` |
 | An unset reply means "wait" | `TestZeroReplyMeansWait` |
+| Every request records the worker's address in the `workers` table | `TestRequestTaskRecordsWorker` |
+| Handing out a task records which worker runs the attempt, and when | `TestAssignmentRecordsWorker` |
+| The first map report sets `task.addr` from the report's `Addr`; later reports do not change it | `TestMapReportRecordsAddr` |
+| `MR_COORDINATOR` set means TCP at that address; unset or empty means the UNIX socket | `TestCoordinatorAddr` |
 | Map output is split by `ihash`, with no pair lost | `TestDoMapPartitionsByKey` |
 | Every bucket gets a file, even an empty one | `TestDoMapCreatesEmptyFiles` |
 | An unreadable input is an error and produces no file | `TestDoMapMissingInput` |
 | A re-executed map task replaces the files of an earlier attempt | `TestDoMapReplacesEarlierAttempt` |
 | Reduce groups values by key: one `key value` line per key, each key in one file, correct counts | `TestDoReduceGroupsAndCounts` |
 | A reduce task with a missing input fails and writes nothing | `TestDoReduceMissingIntermediate` |
+| A failed map attempt leaves no temporary file and does not damage an earlier output | `TestDoMapFailureKeepsOldOutput` |
 | A failed reduce attempt does not damage an earlier output | `TestDoReduceFailureKeepsOldOutput` |
+| A reduce attempt that fails after creating its temporary file removes it | `TestDoReduceFailureRemovesTempFile` |
 | A truncated intermediate file is an error, not a shorter file | `TestReduceHelperCorrupted` |
 
 ## Mutation check
 
-Not run yet on this version of the code.
+To check that the tests distinguish correct from incorrect code, one bug
+at a time was introduced in `coordinator.go` or `worker.go` and the unit
+tests were run. Last run: 2026-11-29, on commit `4cb05e0` plus the two
+cleanup tests below, not on the merge 1 changes (worker ID, `task.addr`,
+`MR_COORDINATOR`).
+
+| Mutant | Caught by |
+|---|---|
+| `>=` instead of `>` in the timeout check | `TestTimeoutReassignsTask` |
+| late tasks never re-assigned | `TestTimeoutReassignsTask`, `TestReassignedTaskRestartsTimer` |
+| no `done` check in `ReportTask` (double counting) | `TestReportCountsEachTaskOnce` |
+| `Done` ignores the map tasks | `TestDoneWithNoReduceTasks` |
+| reduce phase starts with one map task still running | `TestFullJobSequence` and three others |
+| `attempt` not incremented | `TestMapsAreAssignedFirst`, `TestTimeoutReassignsTask`, `TestReassignedTaskRestartsTimer` |
+| `startTime` not updated on re-assignment | `TestReassignedTaskRestartsTimer` |
+| `NReduce` / `NMap` not sent | `TestMapsAreAssignedFirst` / `TestFullJobSequence` |
+| every key sent to bucket 0 | `TestDoMapPartitionsByKey` |
+| map temp files not removed on failure | `TestDoMapFailureKeepsOldOutput` |
+| map output written in place, without temporary files | `TestDoMapFailureKeepsOldOutput` |
+| reduce temp file not removed on failure | `TestDoReduceFailureRemovesTempFile` |
+| no grouping / no sorting before grouping | `TestDoReduceGroupsAndCounts` |
+| missing intermediate file skipped | `TestDoReduceMissingIntermediate`, `TestDoReduceFailureKeepsOldOutput` |
+| truncated file treated as end of file | `TestReduceHelperCorrupted` |
+| wrong output format (`%v: %v`) | `TestDoReduceGroupsAndCounts` |
+| last map task's file not read / first value of each key dropped | `TestDoReduceGroupsAndCounts` |
+| reduce output written to the current directory instead of `dir` | `TestDoReduceGroupsAndCounts` |
+
+`TestDoMapFailureKeepsOldOutput` and `TestDoReduceFailureRemovesTempFile`
+were added because of this check: without them the three cleanup and
+atomicity mutants survived, since the existing failure tests fail before
+any temporary file is created. They make the task fail later by turning
+the final file name into a directory, so that the rename fails.
+
+One mutant still survives on purpose: `reportTask` sending `Attempt = 0`.
+No unit test covers the worker loop, and no decision uses `Attempt` yet;
+a test belongs with the first code that reads it (2.1/2.2).
 
 ## End-to-end tests (`test-mr.sh`)
 
