@@ -26,6 +26,20 @@ cat mr-out-* | sort | more
 The plugin and the program must be built with the same flags
 (both with `-race` or both without).
 
+To run over TCP (for example, with the coordinator on another machine), set
+`MR_COORDINATOR` to the coordinator's `host:port` in every terminal. The
+coordinator listens there and the workers dial it:
+
+```bash
+export MR_COORDINATOR=127.0.0.1:7777               # in every terminal
+go run -race mrcoordinator.go pg-*.txt             # terminal 1
+go run -race mrworker.go wc.so                     # terminals 2, 3, ...
+```
+
+If `MR_COORDINATOR` is unset, everything uses the local UNIX socket, as above.
+The workers still read the input files and the intermediate files from the
+current directory, so for now they must share it with the coordinator.
+
 ## Tests
 
 From `lab02/`:

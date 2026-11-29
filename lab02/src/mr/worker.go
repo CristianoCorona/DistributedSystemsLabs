@@ -1,6 +1,8 @@
 package mr
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -45,9 +47,10 @@ func Worker(mapf func(string, string) []KeyValue,
 	// Your worker implementation here.
 	//
 	dir := "."
+	workerID := newWorkerID() // chosen once: every request and report carries it
 
 	for {
-		args := RequestTaskArgs{}
+		args := RequestTaskArgs{WorkerID: workerID} // Addr stays empty: no file server yet
 		reply := RequestTaskReply{}
 
 		if !call("Coordinator.RequestTask", &args, &reply) {
@@ -62,14 +65,14 @@ func Worker(mapf func(string, string) []KeyValue,
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(MapTask, reply.TaskID, reply.Attempt)
+			reportTask(workerID, MapTask, reply.TaskID, reply.Attempt)
 
 		case ReduceTask:
 			if err := doReduce(reply, reducef, dir); err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(ReduceTask, reply.TaskID, reply.Attempt)
+			reportTask(workerID, ReduceTask, reply.TaskID, reply.Attempt)
 
 		case WaitTask:
 			// Nothing to do yet (for example, the last map tasks are still
@@ -85,6 +88,19 @@ func Worker(mapf func(string, string) []KeyValue,
 		}
 	}
 	// CallExample() was here
+}
+
+// newWorkerID returns an ID for this worker process: hostname-pid-random.
+// The worker chooses it itself, so IDs stay unique across machines and
+// across coordinator restarts (2.2), with no extra RPC to obtain one.
+func newWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	b := make([]byte, 4)
+	rand.Read(b) // tells apart two workers with the same host and a reused pid
+	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b))
 }
 
 // helper function: removeAll closes and deletes the temporary files of a failed map task.
@@ -247,11 +263,12 @@ func reduceHelper(name string) ([]KeyValue, error) {
 	}
 }
 
-// reportTask tells the coordinator that a task is finished. If the call fails,
-// the coordinator has probably exited; the next RequestTask will notice that
-// and end the worker.
-func reportTask(taskType TaskType, taskID int, attempt int) {
-	args := ReportTaskArgs{Type: taskType, TaskID: taskID, Attempt: attempt}
+// reportTask tells the coordinator that a task is finished, and which worker
+// finished it. If the call fails, the coordinator has probably exited; the
+// next RequestTask will notice that and end the worker.
+func reportTask(workerID string, taskType TaskType, taskID int, attempt int) {
+	// Addr stays empty, as in RequestTask: no file server yet.
+	args := ReportTaskArgs{WorkerID: workerID, Type: taskType, TaskID: taskID, Attempt: attempt}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
 }
@@ -261,10 +278,11 @@ func reportTask(taskType TaskType, taskID int, attempt int) {
 // send an RPC request to the coordinator, wait for the response.
 // usually returns true.
 // returns false if something goes wrong.
+// The coordinator's address comes from coordinatorAddr(): TCP if
+// MR_COORDINATOR is set, else the UNIX socket.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	// c, err := rpc.DialHTTP("tcp", "127.0.0.1"+":1234")
-	sockname := coordinatorSock()
-	c, err := rpc.DialHTTP("unix", sockname)
+	network, address := coordinatorAddr()
+	c, err := rpc.DialHTTP(network, address)
 	if err != nil {
 		// The coordinator is gone, so return false instead of log.Fatal, so the worker can exit normally.
 		return false
