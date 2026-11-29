@@ -8,7 +8,7 @@ import (
 	"os"
 	"sync"
 	"time"
-)
+) 
 
 // taskTimeout: how long the coordinator waits for a task to be reported done
 // before it assumes the worker has died and gives the task to another worker.
@@ -19,7 +19,7 @@ const taskTimeout = 10 * time.Second
 type taskState int
 
 const (
-	idle       taskState = iota // not handed out yet (or given up on after a timeout)
+	idle       taskState = iota // not handed out yet 
 	inProgress                  // handed out to a worker, not reported done yet
 	done                        // reported done by a worker
 )
@@ -31,6 +31,7 @@ type task struct {
 	state     taskState
 	startTime time.Time // when the task was last handed out
 	filename  string    // input file; only used for map tasks
+	attempt   int // how many times a task has been handed out 
 }
 
 type Coordinator struct {
@@ -40,6 +41,7 @@ type Coordinator struct {
 	nReduce     int
 	mapsDone    int // number of map tasks in state done
 	reducesDone int // number of reduce tasks in state done
+	now 		func() time.Time //the clock: time.Now, or a fake clock in tests.
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -54,10 +56,11 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 	// The worker needs these to name and count the intermediate files.
 	reply.NReduce = c.nReduce
 	reply.NMap = len(c.mapTasks)
+	now := c.now() 
 
 	switch {
 	case c.mapsDone < len(c.mapTasks): // map phase: some map task is not done yet
-		id := c.pickTask(c.mapTasks)
+		id := c.pickTask(c.mapTasks, now)
 		if id < 0 {
 			reply.Type = WaitTask // all maps taken, some still running
 			return nil
@@ -65,15 +68,17 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Type = MapTask
 		reply.TaskID = id
 		reply.FileName = c.mapTasks[id].filename
+		reply.Attempt = c.mapTasks[id].attempt
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
-		id := c.pickTask(c.reduceTasks)
+		id := c.pickTask(c.reduceTasks, now)
 		if id < 0 {
 			reply.Type = WaitTask // all reduces taken, some still running
 			return nil
 		}
 		reply.Type = ReduceTask
 		reply.TaskID = id
+		reply.Attempt = c.reduceTasks[id].attempt
 
 	default: // every task is done
 		reply.Type = ExitTask
@@ -81,15 +86,17 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 	return nil
 }
 
-// pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none.
-func (c *Coordinator) pickTask( tasks []task) int {
-	now := time.Now()
+// pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none. 
+//Also counts attempt
+func (c *Coordinator) pickTask( tasks []task, now time.Time ) int {
+	
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
 		if t.state == idle ||
 			(t.state == inProgress && now.Sub(t.startTime) > taskTimeout) {
 			t.state = inProgress
 			t.startTime = now
+			t.attempt++
 			return i
 		}
 	}
@@ -150,27 +157,31 @@ func (c *Coordinator) server() {
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.reducesDone == len(c.reduceTasks)
+	return c.mapsDone == len(c.mapTasks) && c.reducesDone == len(c.reduceTasks)
 }
 
+
+func newCoordinator(files []string, nReduce int) *Coordinator {
+	c := &Coordinator{
+		mapTasks: make([]task, len(files)),
+		reduceTasks: make([]task, nReduce),// all idle: the zero value of taskState
+		nReduce: 	nReduce,
+		now: time.Now,
+	}
+	
+	for i, f := range files {
+		c.mapTasks[i].filename = f
+	}
+	return c
+}
 //
 // create a Coordinator.
 // main/mrcoordinator.go calls this function.
 // nReduce is the number of reduce tasks to use.
 //
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
-	c := Coordinator{
-		mapTasks: make([]task, len(files)),
-		reduceTasks: make([]task, nReduce),// all idle: the zero value of taskState
-		nReduce: 	nReduce,
-		
-	}
-	
-	for i, f := range files {
-		c.mapTasks[i].filename = f
-	}
-
+	c := newCoordinator(files, nReduce)
 	c.server()
-	return &c
+	return c
 }
 

@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"net/rpc"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 )
@@ -39,8 +41,12 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
-
+	
+	
 	// Your worker implementation here.
+	//
+	dir := "."
+
 	for {
 		args := RequestTaskArgs{}
 		reply := RequestTaskReply{}
@@ -51,7 +57,7 @@ func Worker(mapf func(string, string) []KeyValue,
 
 		switch reply.Type {
 		case MapTask:
-			if err := doMap(reply, mapf); err != nil {
+			if err := doMap(reply, mapf, dir); err != nil {
 				// Do not report: the coordinator gives the task to another
 				// worker after its timeout.
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
@@ -60,7 +66,7 @@ func Worker(mapf func(string, string) []KeyValue,
 			reportTask(MapTask, reply.TaskID)
 
 		case ReduceTask:
-			if err := doReduce(reply, reducef); err != nil {
+			if err := doReduce(reply, reducef, dir); err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				continue
 			}
@@ -92,7 +98,10 @@ func removeAll(files []*os.File) {
 	}
 }
 
-func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue) error {
+// runs reply.TaskID: it reads the input file, calls mapf, and
+// splits the resulting pairs into reply.NReduce intermediate files dir/mr-X-Y,
+// where X is the map task number and Y the reduce task number.
+func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir string) error {
 	content, err := os.ReadFile(reply.FileName)
 	if err != nil {
 		return fmt.Errorf("reading %v: %w", reply.FileName, err)
@@ -109,7 +118,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue) error {
 	for y := 0; y < reply.NReduce; y++ {
 		// The temporary file is created in the current directory, next to its
 		// final name: a rename is only atomic within the same file system.
-		f, err := os.CreateTemp(".", "mr-tmp-*")
+		f, err := os.CreateTemp(dir, "mr-tmp-*")
 		if err != nil {
 			removeAll(tmpFiles)
 			return err
@@ -135,7 +144,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue) error {
 			removeAll(tmpFiles)
 			return err
 		}
-		final := fmt.Sprintf("mr-%d-%d", reply.TaskID, y)
+		final := filepath.Join(dir, fmt.Sprintf("mr-%d-%d", reply.TaskID, y))
 		if err := os.Rename(f.Name(), final); err != nil {
 			removeAll(tmpFiles)
 			return err
@@ -148,24 +157,17 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue) error {
 // doReduce runs reduce task reply.TaskID: it reads bucket Y from every map
 // task (mr-0-Y ... mr-(NMap-1)-Y), sorts the pairs by key, calls reducef once
 // per distinct key, and writes the results to mr-out-Y.
-func doReduce(reply RequestTaskReply, reducef func(string, []string) string) error {
+func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir string) error {
 	// Read every intermediate key/value pair for this bucket
 	var kva []KeyValue
 	for x := 0; x < reply.NMap; x++ {
-		name := fmt.Sprintf("mr-%d-%d", x, reply.TaskID)
-		f, err := os.Open(name)
+		name := filepath.Join(dir, fmt.Sprintf("mr-%d-%d", x, reply.TaskID))
+		f, err := reduceHelper(name)
 		if err != nil {
 			return fmt.Errorf("opening %v: %w", name, err)
 		}
-		dec := json.NewDecoder(f)
-		for {
-			var kv KeyValue
-			if err := dec.Decode(&kv); err != nil {
-				break // end of file
-			}
-			kva = append(kva, kv)
-		}
-		f.Close()
+
+			kva = append(kva, f...)
 	}
 
 	//then sort
@@ -176,6 +178,15 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string) err
 	if err != nil {
 		return err
 	}
+
+	// Until the rename succeeds, an error anywhere removes the temporary file.
+	success := false
+	defer func() {
+		if !success {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
 
 	// after sorting, for each run of equal keys, collect the values and call reducef once
 	// (the same loop as in main/mrsequential.go).
@@ -190,27 +201,52 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string) err
 		}
 		output := reducef(kva[i].Key, values)
 
-		// this is the correct format for each line of Reduce output.
-		fmt.Fprintf(tmp, "%v %v\n", kva[i].Key, output)
+		if _, err := fmt.Fprintf(tmp, "%v %v\n", kva[i].Key, output); err != nil {
+			return fmt.Errorf("writing output: %w", err)
+		}
 
 		i = j
 	}
 
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
 		return err
 	}
 
 	// Atomic renaming: readers see either no mr-out-Y or the complete one.
 	final := fmt.Sprintf("mr-out-%d", reply.TaskID)
 	if err := os.Rename(tmp.Name(), final); err != nil {
-		os.Remove(tmp.Name())
 		return err
 	}
 
+	success = true
 	return nil
 }
 
+// helper for doReduce 
+// reads every key/value pair from one intermediate file. Unlike
+// stopping at the first decode error, it tells the normal end of the file
+// (io.EOF) apart from a corrupt file, which would otherwise drop data silently.
+func reduceHelper (name string) ([]KeyValue, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var kva []KeyValue
+	dec := json.NewDecoder(f)
+	for {
+		var kv KeyValue
+		err := dec.Decode(&kv)
+		if err == io.EOF {
+			return kva, nil // end of file: everything was read
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decoding %v: %w", name, err)
+		}
+		kva = append(kva, kv)
+	}
+}
 // reportTask tells the coordinator that a task is finished. If the call fails,
 // the coordinator has probably exited; the next RequestTask will notice that
 // and end the worker.

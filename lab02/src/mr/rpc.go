@@ -13,33 +13,14 @@ import (
 	
 )
 
-
-
-//
-// example to show how to declare the arguments
-// and reply for an RPC.
-//
-
-type ExampleArgs struct {
-	X int
-}
-
-type ExampleReply struct {
-	Y int
-}
-
-// Add your RPC definitions here.
-
-
 //TaskType: what a worker should do next
 type TaskType int
 
 //Expected task types for a worker
 const (
-	NoTask TaskType = iota
+	WaitTask TaskType = iota // nothing to hand out yet: sleep, then ask again
 	MapTask
 	ReduceTask
-	WaitTask
 	ExitTask
 )
 
@@ -55,7 +36,7 @@ func (t TaskType) String() string {
 	case ExitTask:
 		return "ExitTask"
 	default:
-		return "NoTask"
+		return "TaskType(" + strconv.Itoa(int (t)) + ")"
 	}
 }
 
@@ -67,11 +48,12 @@ func (t TaskType) String() string {
 type RequestTaskArgs struct {}
 
 type RequestTaskReply struct {
-	Type TaskType
-	TaskID int //map task number or reduce task number 
-	FileName string //for map tasks, the file to read from
-	NReduce int // number of reduce tasks: how many mr-X-Y files a map task writes
-	NMap int // number of map tasks: how many mr-X-Y files a reduce task reads
+	Type 		TaskType
+	TaskID 		int //map task number or reduce task number 
+	FileName 	string //for map tasks, the file to read from
+	NReduce 	int // number of reduce tasks: how many mr-X-Y files a map task writes
+	NMap 		int // number of map tasks: how many mr-X-Y files a reduce task reads
+	Attempt 	int // how many times this task has been handed out starting at 1
 }
 
 //ReportTask: a worker reports the coordinator that it finished a task 
@@ -79,8 +61,9 @@ type RequestTaskReply struct {
 // ReportTaskArgs identifies the finished task. Type and TaskID together are
 // unique, because map task 3 and reduce task 3 are different tasks.
 type ReportTaskArgs struct {
-	Type TaskType
-	TaskID int
+	Type 	TaskType
+	TaskID 	int
+	Attempt int 
 }
 
 // ReportTaskReply is empty: the worker only needs to know the call succeeded.
