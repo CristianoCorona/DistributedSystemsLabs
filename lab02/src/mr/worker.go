@@ -41,8 +41,7 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
-	
-	
+
 	// Your worker implementation here.
 	//
 	dir := "."
@@ -167,7 +166,7 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 			return fmt.Errorf("opening %v: %w", name, err)
 		}
 
-			kva = append(kva, f...)
+		kva = append(kva, f...)
 	}
 
 	//then sort
@@ -222,11 +221,11 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 	return nil
 }
 
-// helper for doReduce 
+// helper for doReduce
 // reads every key/value pair from one intermediate file. Unlike
 // stopping at the first decode error, it tells the normal end of the file
 // (io.EOF) apart from a corrupt file, which would otherwise drop data silently.
-func reduceHelper (name string) ([]KeyValue, error) {
+func reduceHelper(name string) ([]KeyValue, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
@@ -247,6 +246,7 @@ func reduceHelper (name string) ([]KeyValue, error) {
 		kva = append(kva, kv)
 	}
 }
+
 // reportTask tells the coordinator that a task is finished. If the call fails,
 // the coordinator has probably exited; the next RequestTask will notice that
 // and end the worker.

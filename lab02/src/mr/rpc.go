@@ -10,13 +10,12 @@ package mr
 import (
 	"os"
 	"strconv"
-	
 )
 
-//TaskType: what a worker should do next
+// TaskType: what a worker should do next
 type TaskType int
 
-//Expected task types for a worker
+// Expected task types for a worker
 const (
 	WaitTask TaskType = iota // nothing to hand out yet: sleep, then ask again
 	MapTask
@@ -24,7 +23,7 @@ const (
 	ExitTask
 )
 
-//Stringify a TaskType
+// Stringify a TaskType
 func (t TaskType) String() string {
 	switch t {
 	case MapTask:
@@ -36,34 +35,33 @@ func (t TaskType) String() string {
 	case ExitTask:
 		return "ExitTask"
 	default:
-		return "TaskType(" + strconv.Itoa(int (t)) + ")"
+		return "TaskType(" + strconv.Itoa(int(t)) + ")"
 	}
 }
 
-
 //RequestTask: worker asks the coordinator for work
 
-//Args is empty for now, because the coordinator doesn't need to know which worker is requesting a task
-//A workerID could be added later 
-type RequestTaskArgs struct {}
+// Args is empty for now, because the coordinator doesn't need to know which worker is requesting a task
+// A workerID could be added later
+type RequestTaskArgs struct{}
 
 type RequestTaskReply struct {
-	Type 		TaskType
-	TaskID 		int //map task number or reduce task number 
-	FileName 	string //for map tasks, the file to read from
-	NReduce 	int // number of reduce tasks: how many mr-X-Y files a map task writes
-	NMap 		int // number of map tasks: how many mr-X-Y files a reduce task reads
-	Attempt 	int // how many times this task has been handed out starting at 1
+	Type     TaskType
+	TaskID   int    //map task number or reduce task number
+	FileName string //for map tasks, the file to read from
+	NReduce  int    // number of reduce tasks: how many mr-X-Y files a map task writes
+	NMap     int    // number of map tasks: how many mr-X-Y files a reduce task reads
+	Attempt  int    // how many times this task has been handed out starting at 1
 }
 
-//ReportTask: a worker reports the coordinator that it finished a task 
+//ReportTask: a worker reports the coordinator that it finished a task
 
 // ReportTaskArgs identifies the finished task. Type and TaskID together are
 // unique, because map task 3 and reduce task 3 are different tasks.
 type ReportTaskArgs struct {
-	Type 	TaskType
-	TaskID 	int
-	Attempt int 
+	Type    TaskType
+	TaskID  int
+	Attempt int
 }
 
 // ReportTaskReply is empty: the worker only needs to know the call succeeded.
