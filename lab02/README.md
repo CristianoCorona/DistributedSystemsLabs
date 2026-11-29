@@ -50,7 +50,7 @@ Test strategy, covered properties and mutation check:
 | Worker: reduce tasks, `mr-out-X` output in `%v %v` format | done | unit tests, `test-mr.sh` wc and indexer tests |
 | Atomic output (temp file + rename) | done | unit tests |
 | Workers exit when the job is done | done (`ExitTask`, or coordinator unreachable) | unit tests (coordinator side), `test-mr.sh` early exit test |
-| `test-mr.sh` passes | done (one full run, 2026-11-27) | see `docs/testing.md` |
+| `test-mr.sh` passes | done (three full runs, 2026-11-29) | see `docs/testing.md` |
 
 ## Known limitations
 
