@@ -156,7 +156,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 
 // doReduce runs reduce task reply.TaskID: it reads bucket Y from every map
 // task (mr-0-Y ... mr-(NMap-1)-Y), sorts the pairs by key, calls reducef once
-// per distinct key, and writes the results to mr-out-Y.
+// per distinct key, and writes the results to dir/mr-out-Y.
 func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir string) error {
 	// Read every intermediate key/value pair for this bucket
 	var kva []KeyValue
@@ -174,7 +174,7 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 
 	sort.Sort(ByKey(kva))
 
-	tmp, err := os.CreateTemp(".", "mr-tmp-*")
+	tmp, err := os.CreateTemp(dir, "mr-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -213,7 +213,7 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 	}
 
 	// Atomic renaming: readers see either no mr-out-Y or the complete one.
-	final := fmt.Sprintf("mr-out-%d", reply.TaskID)
+	final := filepath.Join(dir, fmt.Sprintf("mr-out-%d", reply.TaskID))
 	if err := os.Rename(tmp.Name(), final); err != nil {
 		return err
 	}
