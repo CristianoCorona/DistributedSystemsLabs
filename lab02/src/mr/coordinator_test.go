@@ -264,3 +264,70 @@ func TestConcurrentWorkersRunEachTaskOnce(t *testing.T) {
 		}
 	}
 }
+
+// requestAs is like request, but sends args, so the coordinator sees which
+// worker is asking and at what address.
+func requestAs(t *testing.T, c *Coordinator, now time.Time, args RequestTaskArgs) RequestTaskReply {
+	t.Helper()
+	c.now = func() time.Time { return now }
+	reply := RequestTaskReply{}
+	if err := c.RequestTask(&args, &reply); err != nil {
+		t.Fatalf("RequestTask returned error: %v", err)
+	}
+	return reply
+}
+
+// TestRequestTaskRecordsWorker: every RequestTask fills the workers table with
+// the sender's address, and a later request updates it. An empty WorkerID is
+// not recorded.
+func TestRequestTaskRecordsWorker(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1", Addr: "h1:1"})
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1", Addr: "h1:2"}) // gets WaitTask, still recorded
+	request(t, c, t0)                                                  // no WorkerID
+
+	want := map[string]workerInfo{"w1": {addr: "h1:2", resets: 0}}
+	if len(c.workers) != len(want) || c.workers["w1"] != want["w1"] {
+		t.Fatalf("workers = %+v, want %+v", c.workers, want)
+	}
+}
+
+// TestAssignmentRecordsWorker: handing out a task records who runs the attempt
+// and when; a reassignment after the timeout replaces both.
+func TestAssignmentRecordsWorker(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"})
+	if got, want := c.mapTasks[0].current, (run{worker: "w1", startTime: t0}); got != want {
+		t.Fatalf("after first assignment current = %+v, want %+v", got, want)
+	}
+
+	late := t0.Add(taskTimeout + time.Second)
+	requestAs(t, c, late, RequestTaskArgs{WorkerID: "w2"})
+	if got, want := c.mapTasks[0].current, (run{worker: "w2", startTime: late}); got != want {
+		t.Fatalf("after reassignment current = %+v, want %+v", got, want)
+	}
+}
+
+// TestMapReportRecordsAddr: the first map report sets task.addr to the
+// address sent in that report; a later report for the same task does not
+// change it.
+func TestMapReportRecordsAddr(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"})
+	late := t0.Add(taskTimeout + time.Second)
+	requestAs(t, c, late, RequestTaskArgs{WorkerID: "w2"}) // second attempt
+
+	// w2 reports first, w1 late. The addresses come only from the reports.
+	for _, r := range []struct{ worker, addr string }{{"w2", "h2:1"}, {"w1", "h1:1"}} {
+		args := ReportTaskArgs{WorkerID: r.worker, Addr: r.addr, Type: MapTask, TaskID: 0}
+		if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
+			t.Fatalf("ReportTask returned error: %v", err)
+		}
+	}
+	if got := c.mapTasks[0].addr; got != "h2:1" {
+		t.Fatalf("addr = %q, want %q (the first reporter)", got, "h2:1")
+	}
+}

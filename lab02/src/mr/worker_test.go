@@ -281,3 +281,62 @@ func TestReduceHelperCorrupted(t *testing.T) {
 		t.Fatal("reduceHelper on a truncated file: want an error, got nil")
 	}
 }
+
+// blockName makes dir/name a non-empty directory, so that renaming a file
+// onto that name fails. Tests use it to make a task fail after its
+// temporary files exist, which is the path where cleanup matters.
+func blockName(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, name, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDoMapFailureKeepsOldOutput checks two properties of a map attempt
+// that fails half-way (here: the rename of mr-0-1 fails):
+// the output of an earlier attempt (mr-0-0) is not damaged, and no
+// temporary file is left behind.
+func TestDoMapFailureKeepsOldOutput(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(input, []byte("a b c d e f g h"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, intermediateName(0, 0))
+	if err := os.WriteFile(old, []byte("old attempt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blockName(t, dir, intermediateName(0, 1))
+
+	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 2}
+	if err := doMap(reply, wordMap, dir); err == nil {
+		t.Fatal("doMap with a blocked output name: want an error, got nil")
+	}
+	// mr-0-0 may hold the old attempt or a complete new one, never a
+	// truncated or missing file.
+	if got := readOrEmpty(t, old); got != "old attempt\n" {
+		if _, err := reduceHelper(old); err != nil || got == "" {
+			t.Fatalf("mr-0-0 damaged by the failed attempt: %q", got)
+		}
+	}
+	noTempFiles(t, dir)
+}
+
+// TestDoReduceFailureRemovesTempFile checks that a reduce attempt that
+// fails after creating its temporary file (here: the final rename fails)
+// removes that file.
+func TestDoReduceFailureRemovesTempFile(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(input, []byte("a b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := doMap(RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}, wordMap, dir); err != nil {
+		t.Fatal(err)
+	}
+	blockName(t, dir, "mr-out-0")
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir); err == nil {
+		t.Fatal("doReduce with a blocked output name: want an error, got nil")
+	}
+	noTempFiles(t, dir)
+}

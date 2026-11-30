@@ -41,9 +41,12 @@ func (t TaskType) String() string {
 
 //RequestTask: worker asks the coordinator for work
 
-// Args is empty for now, because the coordinator doesn't need to know which worker is requesting a task
-// A workerID could be added later
-type RequestTaskArgs struct{}
+// RequestTaskArgs identifies the worker asking for work, so the coordinator
+// knows who runs each attempt and where its map output can be fetched.
+type RequestTaskArgs struct {
+	WorkerID string // chosen by the worker at startup: hostname-pid-random
+	Addr     string // host:port of the worker's file server; empty until it has one
+}
 
 type RequestTaskReply struct {
 	Type     TaskType
@@ -52,6 +55,11 @@ type RequestTaskReply struct {
 	NReduce  int    // number of reduce tasks: how many mr-X-Y files a map task writes
 	NMap     int    // number of map tasks: how many mr-X-Y files a reduce task reads
 	Attempt  int    // how many times this task has been handed out starting at 1
+
+	// For 2.1, declared but not filled yet: map input is still read from disk
+	// and reducers still read local files.
+	Content  []byte   // map only: contents of FileName
+	MapAddrs []string // reduce only: MapAddrs[X] is the address that serves mr-X-Y
 }
 
 //ReportTask: a worker reports the coordinator that it finished a task
@@ -59,13 +67,47 @@ type RequestTaskReply struct {
 // ReportTaskArgs identifies the finished task. Type and TaskID together are
 // unique, because map task 3 and reduce task 3 are different tasks.
 type ReportTaskArgs struct {
-	Type    TaskType
-	TaskID  int
-	Attempt int
+	WorkerID string // the reporting worker: for a map, it now holds the output
+	Addr     string // map only: where the reporter serves its files; empty until it has a file server
+	Type     TaskType
+	TaskID   int
+	Attempt  int
+	Output   []byte // reduce only: contents of mr-out-Y (not filled yet)
 }
 
 // ReportTaskReply is empty: the worker only needs to know the call succeeded.
 type ReportTaskReply struct{}
+
+//ReportFetchFailure: a reducer could not fetch a map's output (no handler yet)
+
+// ReportFetchFailureArgs says that attempt Attempt of reduce task ReduceID
+// could not fetch mr-MapID-ReduceID from the worker at Addr.
+// Rule for the handler (merge 2): a report with an empty Addr never resets
+// map tasks, because a reset clears task.addr to "" and an empty address
+// must never match it.
+type ReportFetchFailureArgs struct {
+	WorkerID string // the reducer
+	ReduceID int
+	Attempt  int // the reducer's attempt, so a stale report frees nothing
+	MapID    int
+	Addr     string // where the reducer tried to fetch from
+}
+
+// ReportFetchFailureReply is empty.
+type ReportFetchFailureReply struct{}
+
+//FetchIntermediate: a reducer asks a worker for one intermediate file (no server yet)
+
+// FetchIntermediateArgs names the file mr-MapID-ReduceID.
+type FetchIntermediateArgs struct {
+	MapID    int
+	ReduceID int
+}
+
+// FetchIntermediateReply carries the file's bytes.
+type FetchIntermediateReply struct {
+	Data []byte
+}
 
 // Cook up a unique-ish UNIX-domain socket name
 // in /var/tmp, for the coordinator.
@@ -75,4 +117,15 @@ func coordinatorSock() string {
 	s := "/var/tmp/5840-mr-"
 	s += strconv.Itoa(os.Getuid())
 	return s
+}
+
+// coordinatorAddr returns the network and address the coordinator listens on
+// and workers dial. If MR_COORDINATOR (host:port) is set, that is TCP, so
+// coordinator and workers can run on different machines; otherwise it is the
+// UNIX socket of coordinatorSock(), as in the basic part.
+func coordinatorAddr() (network, address string) {
+	if addr := os.Getenv("MR_COORDINATOR"); addr != "" {
+		return "tcp", addr
+	}
+	return "unix", coordinatorSock()
 }

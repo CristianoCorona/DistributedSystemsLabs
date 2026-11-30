@@ -26,10 +26,24 @@ const (
 // task is the coordinator's bookkeeping for one map or reduce task. It is only used
 // in the coordinator, so its fields are lowercase.
 type task struct {
-	state     taskState
-	startTime time.Time // when the task was last handed out
-	filename  string    // input file; only used for map tasks
-	attempt   int       // how many times a task has been handed out
+	state    taskState
+	current  run    // the attempt handed out last
+	filename string // input file; only used for map tasks
+	attempt  int    // how many times a task has been handed out
+	addr     string // map only: where the done output can be fetched, set by the map report
+}
+
+// run describes one attempt of a task. It is a struct of its own so that 2.3
+// can keep several attempts of the same task (speculative copies).
+type run struct {
+	worker    string    // WorkerID of the worker running this attempt
+	startTime time.Time // when the attempt was handed out
+}
+
+// workerInfo is what the coordinator knows about one worker, by WorkerID.
+type workerInfo struct {
+	addr   string // file server address, as last sent in RequestTask
+	resets int    // how many times its done maps were reset (always 0 for now)
 }
 
 type Coordinator struct {
@@ -40,6 +54,8 @@ type Coordinator struct {
 	mapsDone    int              // number of map tasks in state done
 	reducesDone int              // number of reduce tasks in state done
 	now         func() time.Time //the clock: time.Now, or a fake clock in tests.
+
+	workers map[string]workerInfo // every worker that asked for work, by WorkerID
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -47,9 +63,17 @@ type Coordinator struct {
 // RequestTask is called by a worker that wants work. It hands out a map task
 // while the map phase lasts, then a reduce task, and finally ExitTask. When
 // every task of the current phase is already taken, it answers WaitTask.
+// It also records the worker's address, so a later map report can say where
+// that map's output lives.
 func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if args.WorkerID != "" { // an empty ID (old callers, unit tests) is not recorded
+		w := c.workers[args.WorkerID] // zero value for a new worker
+		w.addr = args.Addr            // keep resets, update the address
+		c.workers[args.WorkerID] = w
+	}
 
 	// The worker needs these to name and count the intermediate files.
 	reply.NReduce = c.nReduce
@@ -58,7 +82,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 
 	switch {
 	case c.mapsDone < len(c.mapTasks): // map phase: some map task is not done yet
-		id := c.pickTask(c.mapTasks, now)
+		id := c.pickTask(c.mapTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all maps taken, some still running
 			return nil
@@ -69,7 +93,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Attempt = c.mapTasks[id].attempt
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
-		id := c.pickTask(c.reduceTasks, now)
+		id := c.pickTask(c.reduceTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all reduces taken, some still running
 			return nil
@@ -85,15 +109,15 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 }
 
 // pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none.
-// Also counts attempt
-func (c *Coordinator) pickTask(tasks []task, now time.Time) int {
+// Also counts attempt, and records worker as the one running the new attempt.
+func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) int {
 
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
 		if t.state == idle ||
-			(t.state == inProgress && now.Sub(t.startTime) > taskTimeout) {
+			(t.state == inProgress && now.Sub(t.current.startTime) > taskTimeout) {
 			t.state = inProgress
-			t.startTime = now
+			t.current = run{worker: worker, startTime: now} // replaces the late attempt, if any
 			t.attempt++
 			return i
 		}
@@ -105,6 +129,10 @@ func (c *Coordinator) pickTask(tasks []task, now time.Time) int {
 // that are already done are ignored: they come from a worker that was presumed
 // dead but was only slow. That is harmless, because both workers wrote their
 // output with an atomic rename, so the files are complete either way.
+// A map report also records the address sent in the report as the place
+// where that map's output can be fetched. It comes from the report, not from
+// c.workers, because in 2.2 a restarted coordinator may receive a report from
+// a worker it has never seen.
 func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -116,6 +144,7 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 		}
 		if c.mapTasks[args.TaskID].state != done {
 			c.mapTasks[args.TaskID].state = done
+			c.mapTasks[args.TaskID].addr = args.Addr // the reporter has the files
 			c.mapsDone++
 		}
 
@@ -131,14 +160,16 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 	return nil
 }
 
-// start a thread that listens for RPCs from worker.go
+// start a thread that listens for RPCs from worker.go, on the address
+// returned by coordinatorAddr().
 func (c *Coordinator) server() {
 	rpc.Register(c)
 	rpc.HandleHTTP()
-	//l, e := net.Listen("tcp", ":1234")
-	sockname := coordinatorSock()
-	os.Remove(sockname)
-	l, e := net.Listen("unix", sockname)
+	network, address := coordinatorAddr() // TCP if MR_COORDINATOR is set, else the UNIX socket
+	if network == "unix" {
+		os.Remove(address) // a socket left by an earlier run would make Listen fail
+	}
+	l, e := net.Listen(network, address)
 	if e != nil {
 		log.Fatal("listen error:", e)
 	}
@@ -159,6 +190,7 @@ func newCoordinator(files []string, nReduce int) *Coordinator {
 		reduceTasks: make([]task, nReduce), // all idle: the zero value of taskState
 		nReduce:     nReduce,
 		now:         time.Now,
+		workers:     map[string]workerInfo{},
 	}
 
 	for i, f := range files {
