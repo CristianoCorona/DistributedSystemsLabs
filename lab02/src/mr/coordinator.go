@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/rpc"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -59,6 +60,7 @@ type Coordinator struct {
 
 	workers map[string]workerInfo // every worker that asked for work, by WorkerID
 	verbose bool                  // MR_VERBOSE=1: log assignments, fetch failures and map resets
+	outDir  string                // where reduce reports' mr-out-Y files are written
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -160,8 +162,12 @@ func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, la
 // A map report also records the address sent in the report as the place
 // where that map's output can be fetched. It comes from the report, not from
 // c.workers, because in 2.2 a restarted coordinator may receive a report from
-// a worker it has never seen.
+// a worker it has never seen. A reduce report carries the task's output,
+// which reportReduce stores before the task counts as done.
 func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) error {
+	if args.Type == ReduceTask {
+		return c.reportReduce(args) // takes c.mu itself: it writes a file in between
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -175,15 +181,60 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 			c.mapTasks[args.TaskID].addr = args.Addr // the reporter has the files
 			c.mapsDone++
 		}
+	}
+	return nil
+}
 
-	case ReduceTask:
-		if args.TaskID < 0 || args.TaskID >= len(c.reduceTasks) {
-			return nil
-		}
-		if c.reduceTasks[args.TaskID].state != done {
-			c.reduceTasks[args.TaskID].state = done
-			c.reducesDone++
-		}
+// reportReduce handles a reduce report: it writes args.Output to
+// c.outDir/mr-out-Y, then marks the task done, so a done reduce task's output
+// always exists on the coordinator (invariant 2 of the 2.1 design doc). The
+// file is written outside c.mu, because disk I/O under the lock would block
+// every other RPC. Two concurrent reports for the same task both pass the
+// first check and both write; that is harmless, because reduce is
+// deterministic (same bytes) and the rename is atomic. If the write fails the
+// task stays not done and the error goes back to the worker; the task is
+// reassigned after the timeout.
+func (c *Coordinator) reportReduce(args *ReportTaskArgs) error {
+	c.mu.Lock()
+	if args.TaskID < 0 || args.TaskID >= len(c.reduceTasks) ||
+		c.reduceTasks[args.TaskID].state == done {
+		c.mu.Unlock()
+		return nil // invalid id, or a late report for a task already done: ignore
+	}
+	c.mu.Unlock()
+
+	if err := writeOutput(c.outDir, args.TaskID, args.Output); err != nil {
+		return fmt.Errorf("storing mr-out-%d: %w", args.TaskID, err)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reduceTasks[args.TaskID].state != done { // first report wins, as for maps
+		c.reduceTasks[args.TaskID].state = done
+		c.reducesDone++
+	}
+	return nil
+}
+
+// writeOutput writes data to dir/mr-out-y atomically: a temporary file in the
+// same directory, then a rename, so nobody sees a partial mr-out-y.
+func writeOutput(dir string, y int, data []byte) error {
+	tmp, err := os.CreateTemp(dir, "mr-tmp-*") // never matches mr-out*, which test-mr.sh reads
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, fmt.Sprintf("mr-out-%d", y))); err != nil {
+		os.Remove(tmp.Name())
+		return err
 	}
 	return nil
 }
@@ -299,6 +350,7 @@ func newCoordinator(files []string, nReduce int) *Coordinator {
 		now:         time.Now,
 		workers:     map[string]workerInfo{},
 		verbose:     os.Getenv("MR_VERBOSE") == "1",
+		outDir:      ".", // the job's output goes next to mrcoordinator, where test-mr.sh reads it
 	}
 
 	for i, f := range files {

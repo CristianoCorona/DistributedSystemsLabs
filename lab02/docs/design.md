@@ -21,7 +21,7 @@ because each reduce task reads the output of all map tasks.
 | RPC | Sent by the worker when | Reply |
 |---|---|---|
 | `Coordinator.RequestTask` | it is ready for work | `MapTask`, `ReduceTask`, `WaitTask` or `ExitTask`, plus the fields that task needs |
-| `Coordinator.ReportTask` | all output files of its task have been renamed to their final names | empty |
+| `Coordinator.ReportTask` | all output files of its task have been renamed to their final names; a reduce report carries the bytes of `mr-out-Y` in `Output` | empty, or an error if the coordinator could not store the output |
 | `Coordinator.ReportFetchFailure` | a reduce task could not fetch a map's output, even after retrying | empty |
 
 Served by each worker, called by reducers:
@@ -42,8 +42,22 @@ A map task's reply carries its input in `Content`: `MakeCoordinator`
 reads every input file once (`loadInputs`), so workers need no copy of the
 inputs, and `RequestTask` does no disk I/O under the lock. `newCoordinator`
 stays I/O-free for the unit tests. A reduce task's reply carries
-`MapAddrs[X]`, the address that serves `mr-X-Y`. `ReportTaskArgs.Output`
-is declared but not used yet (output upload, merge 3).
+`MapAddrs[X]`, the address that serves `mr-X-Y`.
+
+The reducer still writes `mr-out-Y` in its own `MR_DATA_DIR`, then sends its
+bytes in `ReportTaskArgs.Output`. On a report for a reduce task that is not
+done, the coordinator stores them in its output directory (`c.outDir`, `.`
+from `newCoordinator`, replaced by a temporary directory in unit tests), and only then
+marks the task done. So the whole output of a finished job is on the
+coordinator's machine (invariant 2 of the 2.1 design doc). The write uses
+a temporary file and a rename, like the workers' writes. It happens
+outside `c.mu`: the handler checks the task under the lock, releases it,
+writes, and takes the lock again to mark the task done (first report
+wins). Two concurrent reports for the same task both write, which is
+harmless: reduce is deterministic and the rename is atomic. If the write
+fails, the task stays not done, the worker's call gets the error, and the
+task is reassigned after the timeout. With `test-mr.sh` the coordinator
+and the workers share `.` and write identical `mr-out-Y` files.
 
 ## Fetching and worker failures
 
