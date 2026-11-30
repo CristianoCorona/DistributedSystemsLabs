@@ -43,6 +43,9 @@ From `lab02/`:
 | Map output is split by `ihash`, with no pair lost | `TestDoMapPartitionsByKey` |
 | Every bucket gets a file, even an empty one | `TestDoMapCreatesEmptyFiles` |
 | Every input is read once by the coordinator; an unreadable one is an error naming the file | `TestLoadInputs` |
+| A reduce report stores `mr-out-Y` with the reported bytes before the task is done; a second report changes nothing (invariant 2) | `TestReduceReportStoresOutput` |
+| If the coordinator cannot store the output, the report fails and the task is not done | `TestReduceReportWriteFails` |
+| A map report writes no output file | `TestMapReportWritesNothing` |
 | A map task carries its input in `Content`; a reduce task carries every map's address in `MapAddrs` | `TestRequestTaskSendsContentAndMapAddrs` |
 | A fetch failure from the current attempt, at the holder's address, frees the reduce task and resets every map done there, and only those | `TestFetchFailureResetsHolderMaps` |
 | A fetch failure from a replaced attempt, or for a done reduce task, changes nothing | `TestFetchFailureStaleAttempt` |
@@ -123,11 +126,12 @@ crashes. The test names are those printed by the script.
 | early exit | PASS |
 | crash | PASS |
 
-Last run: 2026-11-30, on merge 2 of 2.1 (fetch over RPC, with the local
-fallback), `bash test-mr-many.sh 5`: all 5 trials passed. Crash test
-durations: 32, 54, 41, 39 and 48 s (maximum 54 s; on commit `4cb05e0`: 35
-to 52 s). Without the local fallback the crash test took 89 to 141 s and
-failed once on the script's 120 s limit.
+Last run: 2026-12-01, on merge 3 of 2.1 (output upload),
+`bash test-mr-many.sh 5`: all 5 trials passed. Crash test durations: 43,
+33, 52, 80 and 44 s (maximum 80 s, under the script's 120 s limit). On merge
+2 the durations were 32 to 54 s, and on commit `4cb05e0` 35 to 52 s. Without
+the local fallback of merge 2 the crash test took 89 to 141 s and failed
+once on the 120 s limit.
 
 The crash test depends on random crashes, so a single pass does not
 prove the implementation always passes. The lab grades with
