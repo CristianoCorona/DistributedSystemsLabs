@@ -8,12 +8,15 @@ package mr
 //
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // wordMap is a tiny Map function for tests: it emits (word, "1") for every
@@ -86,6 +89,26 @@ func readOrEmpty(t *testing.T, path string) string {
 	return string(data)
 }
 
+// withContent returns reply with Content set to the contents of
+// reply.FileName, as the coordinator's loadInputs would send it.
+func withContent(t *testing.T, reply RequestTaskReply) RequestTaskReply {
+	t.Helper()
+	data, err := os.ReadFile(reply.FileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply.Content = data
+	return reply
+}
+
+// localFetch returns a fetch function for doReduce that reads mr-x-y from
+// dir, standing in for the RPC to the worker that holds the file.
+func localFetch(dir string) func(x, y int) ([]byte, error) {
+	return func(x, y int) ([]byte, error) {
+		return os.ReadFile(filepath.Join(dir, intermediateName(x, y)))
+	}
+}
+
 // TestDoMapPartitionsByKey checks the core map-side properties: one file per
 // reduce task (even if empty), every key in the bucket chosen by ihash, no
 // pair lost, and no temporary file left behind.
@@ -98,7 +121,7 @@ func TestDoMapPartitionsByKey(t *testing.T) {
 
 	const nReduce = 5
 	reply := RequestTaskReply{Type: MapTask, TaskID: 4, FileName: input, NReduce: nReduce}
-	if err := doMap(reply, wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 
@@ -132,26 +155,13 @@ func TestDoMapCreatesEmptyFiles(t *testing.T) {
 
 	const nReduce = 4
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: nReduce}
-	if err := doMap(reply, wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 	for y := 0; y < nReduce; y++ {
 		if _, err := os.Stat(filepath.Join(dir, intermediateName(0, y))); err != nil {
 			t.Errorf("file for reduce task %d missing: %v", y, err)
 		}
-	}
-}
-
-// TestDoMapMissingInput checks that an unreadable input is reported as an
-// error and produces no intermediate file.
-func TestDoMapMissingInput(t *testing.T) {
-	dir := t.TempDir()
-	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: filepath.Join(dir, "nope.txt"), NReduce: 3}
-	if err := doMap(reply, wordMap, dir); err == nil {
-		t.Fatal("doMap with a missing input file: want an error, got nil")
-	}
-	if names := listDir(t, dir); len(names) != 0 {
-		t.Fatalf("files created despite the error: %v", names)
 	}
 }
 
@@ -165,7 +175,7 @@ func TestDoMapReplacesEarlierAttempt(t *testing.T) {
 	}
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}
 	for attempt := 1; attempt <= 2; attempt++ {
-		if err := doMap(reply, wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
 			t.Fatalf("attempt %d: %v", attempt, err)
 		}
 	}
@@ -191,7 +201,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		reply := RequestTaskReply{Type: MapTask, TaskID: x, FileName: path, NReduce: nReduce}
-		if err := doMap(reply, wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
 			t.Fatalf("doMap %d: %v", x, err)
 		}
 	}
@@ -200,7 +210,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 	got := map[string]string{}
 	for y := 0; y < nReduce; y++ {
 		reply := RequestTaskReply{Type: ReduceTask, TaskID: y, NMap: len(inputs)}
-		if err := doReduce(reply, countReduce, dir); err != nil {
+		if err := doReduce(reply, countReduce, dir, localFetch(dir)); err != nil {
 			t.Fatalf("doReduce %d: %v", y, err)
 		}
 		out := readOrEmpty(t, filepath.Join(dir, "mr-out-"+strconv.Itoa(y)))
@@ -239,10 +249,10 @@ func TestDoReduceMissingIntermediate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only map task 0 runs, but the reduce task expects two map tasks.
-	if err := doMap(RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}, wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
 		t.Fatal(err)
 	}
-	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir)
+	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir, localFetch(dir))
 	if err == nil {
 		t.Fatal("doReduce with a missing mr-1-0: want an error, got nil")
 	}
@@ -260,7 +270,7 @@ func TestDoReduceFailureKeepsOldOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No intermediate files at all: the reduce task must fail.
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
 		t.Fatal("want an error, got nil")
 	}
 	if got := readOrEmpty(t, filepath.Join(dir, "mr-out-0")); got != "good output\n" {
@@ -309,7 +319,7 @@ func TestDoMapFailureKeepsOldOutput(t *testing.T) {
 	blockName(t, dir, intermediateName(0, 1))
 
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 2}
-	if err := doMap(reply, wordMap, dir); err == nil {
+	if err := doMap(withContent(t, reply), wordMap, dir); err == nil {
 		t.Fatal("doMap with a blocked output name: want an error, got nil")
 	}
 	// mr-0-0 may hold the old attempt or a complete new one, never a
@@ -331,12 +341,141 @@ func TestDoReduceFailureRemovesTempFile(t *testing.T) {
 	if err := os.WriteFile(input, []byte("a b"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := doMap(RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}, wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
 		t.Fatal(err)
 	}
 	blockName(t, dir, "mr-out-0")
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
 		t.Fatal("doReduce with a blocked output name: want an error, got nil")
 	}
 	noTempFiles(t, dir)
+}
+
+// TestFetchIntermediateOverRPC starts a real file server on 127.0.0.1:0 in a
+// temporary directory and fetches from it over TCP: a present file comes
+// back byte for byte, a missing one is an error.
+func TestFetchIntermediateOverRPC(t *testing.T) {
+	dir := t.TempDir()
+	want := `{"Key":"a","Value":"1"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, intermediateName(3, 1)), []byte(want), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l, err := startFileServer("127.0.0.1:0", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	addr := l.Addr().String() // the real port, never :0
+
+	got, err := fetchIntermediate(addr, 3, 1)
+	if err != nil || string(got) != want {
+		t.Fatalf("fetch mr-3-1: got %q, %v; want %q, nil", got, err, want)
+	}
+	if _, err := fetchIntermediate(addr, 3, 2); err == nil {
+		t.Fatal("fetch of a missing mr-3-2: want an error, got nil")
+	}
+}
+
+// closedAddr returns a 127.0.0.1 address where nobody listens: every dial
+// is refused.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
+}
+
+// TestFetchWithRetryReportsFetchError: a refused connection (nobody listens
+// at the address) fails at once, without retries, and the error is a
+// *fetchError naming the map and address, which the worker loop turns into a
+// ReportFetchFailure.
+func TestFetchWithRetryReportsFetchError(t *testing.T) {
+	addr := closedAddr(t)
+
+	start := time.Now()
+	_, err := fetchWithRetry([]string{"unused", addr}, 1, 0)
+	var fe *fetchError
+	if !errors.As(err, &fe) || fe.mapID != 1 || fe.addr != addr {
+		t.Fatalf("got %v, want a *fetchError for map 1 at %s", err, addr)
+	}
+	if d := time.Since(start); d >= fetchRetryDelay {
+		t.Errorf("a refused connection took %v: it was retried", d)
+	}
+}
+
+// TestFetchRetriesOtherErrors: an error other than a refused connection
+// (here: the holder answers, but the file is missing) is retried
+// fetchAttempts times before giving up. Takes about 2 s.
+func TestFetchRetriesOtherErrors(t *testing.T) {
+	l, err := startFileServer("127.0.0.1:0", t.TempDir()) // serves an empty directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	start := time.Now()
+	_, err = fetchWithRetry([]string{l.Addr().String()}, 0, 0)
+	var fe *fetchError
+	if !errors.As(err, &fe) {
+		t.Fatalf("got %v, want a *fetchError", err)
+	}
+	if d, want := time.Since(start), time.Duration(fetchAttempts-1)*fetchRetryDelay; d < want {
+		t.Errorf("gave up after %v, want at least %v (%d tries)", d, want, fetchAttempts)
+	}
+}
+
+// TestFetchOrLocalFallsBack: when the fetch fails, the reducer uses its own
+// copy of mr-x-y if it has one; without one, the fetch error stands.
+func TestFetchOrLocalFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	addrs := []string{closedAddr(t)}
+
+	if _, err := fetchOrLocal(addrs, 0, 0, dir, false); err == nil {
+		t.Fatal("no holder and no local copy: want an error, got nil")
+	}
+
+	want := `{"Key":"a","Value":"1"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, intermediateName(0, 0)), []byte(want), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fetchOrLocal(addrs, 0, 0, dir, false)
+	if err != nil || string(got) != want {
+		t.Fatalf("with a local copy: got %q, %v; want %q, nil", got, err, want)
+	}
+}
+
+// TestCheckAdvertised: a loopback or unspecified advertised address is
+// refused only when the coordinator is on another machine.
+func TestCheckAdvertised(t *testing.T) {
+	tcp := func(s string) net.Addr {
+		a, err := net.ResolveTCPAddr("tcp", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	cases := []struct {
+		network, coord, advertised string
+		wantErr                    bool
+	}{
+		{"unix", "/var/tmp/5840-mr-0", "127.0.0.1:4000", false},
+		{"tcp", "127.0.0.1:7777", "127.0.0.1:4000", false},
+		{"tcp", "localhost:7777", "0.0.0.0:4000", false},
+		{"tcp", ":7777", "127.0.0.1:4000", false},
+		{"tcp", "10.0.0.5:7777", "10.0.0.6:4000", false},
+		{"tcp", "10.0.0.5:7777", "127.0.0.1:4000", true},
+		{"tcp", "10.0.0.5:7777", "0.0.0.0:4000", true},
+		{"tcp", "10.0.0.5:7777", "[::]:4000", true},
+		{"tcp", "coordinator.internal:7777", "127.0.0.1:4000", true},
+	}
+	for _, tc := range cases {
+		err := checkAdvertised(tc.network, tc.coord, tcp(tc.advertised))
+		if (err != nil) != tc.wantErr {
+			t.Errorf("checkAdvertised(%s %s, %s) = %v, want error: %v", tc.network, tc.coord, tc.advertised, err, tc.wantErr)
+		}
+	}
 }

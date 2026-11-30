@@ -10,7 +10,7 @@ are meaningful.
 |---|---|---|---|
 | Unit tests | `src/mr/coordinator_test.go` | the coordinator's scheduling logic, with a fake clock and no RPC | ~1 s |
 | Unit tests | `src/mr/rpc_test.go` | the choice between the UNIX socket and TCP (`MR_COORDINATOR`) | < 1 s |
-| Unit tests | `src/mr/worker_test.go` | the worker's file handling, in temporary directories | < 1 s |
+| Unit tests | `src/mr/worker_test.go` | the worker's file handling, in temporary directories, and fetches over a real RPC on `127.0.0.1` | ~2 s |
 | End-to-end tests | `src/main/test-mr.sh` (from the lab) | real processes, plugins and files: output correctness, parallelism, crashes | minutes |
 
 Unit tests come first because they pinpoint the faulty rule (e.g. "map
@@ -42,7 +42,21 @@ From `lab02/`:
 | `MR_COORDINATOR` set means TCP at that address; unset or empty means the UNIX socket | `TestCoordinatorAddr` |
 | Map output is split by `ihash`, with no pair lost | `TestDoMapPartitionsByKey` |
 | Every bucket gets a file, even an empty one | `TestDoMapCreatesEmptyFiles` |
-| An unreadable input is an error and produces no file | `TestDoMapMissingInput` |
+| Every input is read once by the coordinator; an unreadable one is an error naming the file | `TestLoadInputs` |
+| A map task carries its input in `Content`; a reduce task carries every map's address in `MapAddrs` | `TestRequestTaskSendsContentAndMapAddrs` |
+| A fetch failure from the current attempt, at the holder's address, frees the reduce task and resets every map done there, and only those | `TestFetchFailureResetsHolderMaps` |
+| A fetch failure from a replaced attempt, or for a done reduce task, changes nothing | `TestFetchFailureStaleAttempt` |
+| A fetch failure at another address changes no map, but frees a current reduce attempt (invariant 4) | `TestFetchFailureDifferentAddr` |
+| An empty `Addr` never resets maps | `TestFetchFailureEmptyAddr` |
+| A second report for maps already reset changes no map and does not count as a reset | `TestFetchFailureAlreadyResetMap` |
+| A done map's `addr` is a reporter's address; a map that is not done has an empty `addr` (invariants 1 and 5) | `checkAddrInvariants`, in the four fetch-failure tests above that change state |
+| The second reset of the same worker logs an error naming it and the security group | `TestSecondResetLogsError` |
+| `Worker.FetchIntermediate` returns a file byte for byte, and an error for a missing one | `TestFetchIntermediateOverRPC` |
+| A refused connection fails at once, without retries, and returns the map and address to report | `TestFetchWithRetryReportsFetchError` |
+| Other fetch errors are retried 3 times | `TestFetchRetriesOtherErrors` |
+| After a failed fetch the reducer uses its own copy of `mr-X-Y` if it has one; otherwise the error stands | `TestFetchOrLocalFallsBack` |
+| Once every reduce task is done the job is done, even with map tasks reset | `TestAllReducesDoneEndsJob` |
+| A loopback or unspecified advertised address is refused only with a coordinator on another machine | `TestCheckAdvertised` |
 | A re-executed map task replaces the files of an earlier attempt | `TestDoMapReplacesEarlierAttempt` |
 | Reduce groups values by key: one `key value` line per key, each key in one file, correct counts | `TestDoReduceGroupsAndCounts` |
 | A reduce task with a missing input fails and writes nothing | `TestDoReduceMissingIntermediate` |
@@ -109,8 +123,11 @@ crashes. The test names are those printed by the script.
 | early exit | PASS |
 | crash | PASS |
 
-Last run: 2026-11-29, three full runs with the race detector (the script's
-default).
+Last run: 2026-11-30, on merge 2 of 2.1 (fetch over RPC, with the local
+fallback), `bash test-mr-many.sh 5`: all 5 trials passed. Crash test
+durations: 32, 54, 41, 39 and 48 s (maximum 54 s; on commit `4cb05e0`: 35
+to 52 s). Without the local fallback the crash test took 89 to 141 s and
+failed once on the script's 120 s limit.
 
 The crash test depends on random crashes, so a single pass does not
 prove the implementation always passes. The lab grades with

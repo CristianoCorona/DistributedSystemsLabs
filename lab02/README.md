@@ -17,7 +17,7 @@ All commands run from `src/main`.
 
 ```bash
 go build -race -buildmode=plugin ../mrapps/wc.go   # rebuild after any change in src/mr
-rm -f mr-out*
+rm -f mr-*                                         # MR_DATA_DIR (here src/main) must hold no mr-X-Y from an earlier run
 go run -race mrcoordinator.go pg-*.txt             # terminal 1
 go run -race mrworker.go wc.so                     # terminals 2, 3, ...
 cat mr-out-* | sort | more
@@ -37,8 +37,30 @@ go run -race mrworker.go wc.so                     # terminals 2, 3, ...
 ```
 
 If `MR_COORDINATOR` is unset, everything uses the local UNIX socket, as above.
-The workers still read the input files and the intermediate files from the
-current directory, so for now they must share it with the coordinator.
+
+Workers do not need the input files or a shared directory: the coordinator
+sends each map task its input, and reducers fetch intermediate files from
+the worker that wrote them. Two more variables configure a worker:
+
+- `MR_WORKER_ADDR`: where it serves its files (default `127.0.0.1:0`, any
+  free port). With the coordinator on another machine, use this machine's
+  private IP, for example `10.0.0.12:7001`; a loopback or `0.0.0.0`
+  address is refused.
+- `MR_DATA_DIR`: where it keeps its `mr-X-Y` and `mr-out-Y` files
+  (default `.`). It must be empty when the worker starts: a reducer that
+  cannot fetch a file falls back to its own copy, if it has one.
+
+For example, two workers on one machine with separate directories:
+
+```bash
+export MR_COORDINATOR=127.0.0.1:7777
+MR_DATA_DIR=/tmp/w1 go run -race mrworker.go wc.so   # terminal 2
+MR_DATA_DIR=/tmp/w2 go run -race mrworker.go wc.so   # terminal 3
+```
+
+The `mr-out-Y` files stay in each worker's `MR_DATA_DIR` for now (merge 3
+of 2.1 sends them to the coordinator). Set `MR_VERBOSE=1` for the
+coordinator to log assignments, fetch failures and map resets.
 
 ## Tests
 
