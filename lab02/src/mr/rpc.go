@@ -72,7 +72,7 @@ type ReportTaskArgs struct {
 	Type     TaskType
 	TaskID   int
 	Attempt  int
-	Output   []byte // reduce only: contents of mr-out-Y (not filled yet)
+	Output   []byte // reduce only: contents of mr-out-Y, stored by the coordinator
 }
 
 // ReportTaskReply is empty: the worker only needs to know the call succeeded.

@@ -38,9 +38,13 @@ func request(t *testing.T, c *Coordinator, now time.Time) RequestTaskReply {
 }
 
 // report tells c that a task finished, and fails the test if the coordinator
-// returns an error.
+// returns an error. A reduce report makes c write mr-out-Y, so c gets a
+// temporary output directory if it still has the production one.
 func report(t *testing.T, c *Coordinator, typ TaskType, id, attempt int) {
 	t.Helper() // on failure, report the caller's line, not this one
+	if c.outDir == "." {
+		c.outDir = t.TempDir() // unit tests never write into the package directory
+	}
 	args := ReportTaskArgs{Type: typ, TaskID: id, Attempt: attempt}
 	if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
 		t.Fatalf("ReportTask(%+v) returned error: %v", args, err)
@@ -228,16 +232,22 @@ func TestConcurrentWorkersRunEachTaskOnce(t *testing.T) {
 		files[i] = "input"
 	}
 	c := newCoordinator(files, nReduce) // uses the real clock, time.Now
+	c.outDir = t.TempDir()              // reduce reports write mr-out-Y here
 
 	var mu sync.Mutex        // protects runs, which the workers share
 	runs := map[[2]int]int{} // key: {task type, task ID}; value: times assigned
 	var wg sync.WaitGroup
+	deadline := time.Now().Add(30 * time.Second) // a job that never ends fails the test instead of hanging it
 
 	for w := 0; w < nWorkers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for {
+				if time.Now().After(deadline) {
+					t.Errorf("worker still running after 30 s: the job never finished")
+					return // t.Errorf, not t.Fatal: this is not the test's goroutine
+				}
 				reply := RequestTaskReply{}
 				c.RequestTask(&RequestTaskArgs{}, &reply) // real handler, real clock
 				switch reply.Type {
@@ -604,5 +614,71 @@ func TestAllReducesDoneEndsJob(t *testing.T) {
 	}
 	if r := request(t, c, late); r.Type != ExitTask {
 		t.Errorf("every reduce task is done, but RequestTask answered %v, want ExitTask", r.Type)
+	}
+}
+
+// reduceReport sends a reduce report for task id carrying output, and
+// returns the coordinator's error.
+func reduceReport(c *Coordinator, id int, output string) error {
+	args := ReportTaskArgs{WorkerID: "w", Type: ReduceTask, TaskID: id, Attempt: 1, Output: []byte(output)}
+	return c.ReportTask(&args, &ReportTaskReply{})
+}
+
+// TestReduceReportStoresOutput is invariant 2 of the design doc: a reduce
+// report writes mr-out-Y with the bytes it carries into the coordinator's
+// output directory before the task counts as done, and a second report for
+// the same task changes nothing.
+func TestReduceReportStoresOutput(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 1)
+	c.outDir = t.TempDir()
+	path := filepath.Join(c.outDir, "mr-out-0")
+
+	if err := reduceReport(c, 0, "a 1\nb 2\n"); err != nil {
+		t.Fatalf("first report: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "a 1\nb 2\n" {
+		t.Fatalf("mr-out-0 = %q, %v; want the reported bytes", got, err)
+	}
+	if c.reduceTasks[0].state != done || c.reducesDone != 1 {
+		t.Fatalf("after the report: state %v, reducesDone %d; want done, 1", c.reduceTasks[0].state, c.reducesDone)
+	}
+
+	if err := reduceReport(c, 0, "different\n"); err != nil {
+		t.Fatalf("second report: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "a 1\nb 2\n" {
+		t.Errorf("a second report changed mr-out-0 to %q", got)
+	}
+	if c.reducesDone != 1 {
+		t.Errorf("reducesDone = %d after a second report, want 1", c.reducesDone)
+	}
+	if names, _ := filepath.Glob(filepath.Join(c.outDir, "mr-tmp-*")); len(names) != 0 {
+		t.Errorf("temporary files left behind: %v", names)
+	}
+}
+
+// TestReduceReportWriteFails: if the output cannot be stored, the report
+// returns an error and the task is not done, so it is reassigned later.
+func TestReduceReportWriteFails(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 1)
+	c.outDir = filepath.Join(t.TempDir(), "missing") // does not exist: the write fails
+
+	if err := reduceReport(c, 0, "a 1\n"); err == nil {
+		t.Fatal("report with an unwritable output directory: want an error, got nil")
+	}
+	if c.reduceTasks[0].state == done || c.reducesDone != 0 || c.Done() {
+		t.Fatalf("the task counts as done although its output was not stored")
+	}
+}
+
+// TestMapReportWritesNothing: only reduce reports produce output files.
+func TestMapReportWritesNothing(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	c.outDir = t.TempDir()
+	request(t, c, t0)
+	report(t, c, MapTask, 0, 1)
+
+	if names := listDir(t, c.outDir); len(names) != 0 {
+		t.Fatalf("a map report wrote %v", names)
 	}
 }

@@ -104,7 +104,7 @@ func Worker(mapf func(string, string) []KeyValue,
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt)
+			reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt, nil)
 
 		case ReduceTask:
 			fetch := func(x, y int) ([]byte, error) { return fetchOrLocal(reply.MapAddrs, x, y, dir, verbose) }
@@ -117,7 +117,14 @@ func Worker(mapf func(string, string) []KeyValue,
 				}
 				continue
 			}
-			reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt)
+			// The output goes to the coordinator with the report: the job's
+			// result must not stay on this machine.
+			output, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("mr-out-%d", reply.TaskID)))
+			if err != nil {
+				log.Printf("reduce task %d: reading its output: %v", reply.TaskID, err)
+				continue // not reported: reassigned after the timeout
+			}
+			reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt, output)
 
 		case WaitTask:
 			// Nothing to do yet (for example, the last map tasks are still
@@ -319,11 +326,13 @@ func decodeIntermediate(r io.Reader, name string) ([]KeyValue, error) {
 }
 
 // reportTask tells the coordinator that a task is finished, which worker
-// finished it, and where that worker serves its files (addr). If the call
-// fails, the coordinator has probably exited; the next RequestTask will
-// notice that and end the worker.
-func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt int) {
-	args := ReportTaskArgs{WorkerID: workerID, Addr: addr, Type: taskType, TaskID: taskID, Attempt: attempt}
+// finished it, and where that worker serves its files (addr). For a reduce
+// task, output is the contents of mr-out-Y, which the coordinator stores (nil
+// for a map task). If the call fails, the coordinator has probably exited, or
+// could not store the output; the next RequestTask will notice the first, and
+// the task's timeout handles the second.
+func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt int, output []byte) {
+	args := ReportTaskArgs{WorkerID: workerID, Addr: addr, Type: taskType, TaskID: taskID, Attempt: attempt, Output: output}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
 }

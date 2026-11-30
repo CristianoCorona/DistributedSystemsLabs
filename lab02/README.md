@@ -58,9 +58,11 @@ MR_DATA_DIR=/tmp/w1 go run -race mrworker.go wc.so   # terminal 2
 MR_DATA_DIR=/tmp/w2 go run -race mrworker.go wc.so   # terminal 3
 ```
 
-The `mr-out-Y` files stay in each worker's `MR_DATA_DIR` for now (merge 3
-of 2.1 sends them to the coordinator). Set `MR_VERBOSE=1` for the
-coordinator to log assignments, fetch failures and map resets.
+Each reducer sends its `mr-out-Y` to the coordinator with its report, so the
+job's whole output ends up in the coordinator's directory: on AWS, check it
+on the coordinator's machine only (`cat mr-out-* | sort`). Workers keep a
+copy in their `MR_DATA_DIR`. Set `MR_VERBOSE=1` for the coordinator to log
+assignments, fetch failures and map resets.
 
 ## Tests
 
