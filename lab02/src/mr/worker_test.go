@@ -4,9 +4,7 @@ package mr
 // Unit tests for the worker's map and reduce code.
 //
 // Every test works in its own temporary directory (t.TempDir), which Go
-// deletes automatically when the test ends. doReduce writes mr-out-Y to the
-// current directory, so the reduce tests first move into their temporary
-// directory with chdirTo.
+// deletes automatically when the test ends.
 //
 
 import (
@@ -73,20 +71,6 @@ func noTempFiles(t *testing.T, dir string) {
 			t.Errorf("temporary file left behind: %s", name)
 		}
 	}
-}
-
-// chdirTo makes dir the current directory for the rest of the test, and
-// moves back when the test ends.
-func chdirTo(t *testing.T, dir string) {
-	t.Helper()
-	old, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chdir(old) })
 }
 
 // readOrEmpty returns the contents of path, or "" if it does not exist.
@@ -196,7 +180,6 @@ func TestDoMapReplacesEarlierAttempt(t *testing.T) {
 // key in exactly one mr-out file, with the right count.
 func TestDoReduceGroupsAndCounts(t *testing.T) {
 	dir := t.TempDir()
-	chdirTo(t, dir)                        // mr-out-Y is written to the current directory
 	inputs := []string{"a b a c", "b a d"} // a:3 b:2 c:1 d:1
 	want := map[string]string{"a": "3", "b": "2", "c": "1", "d": "1"}
 	const nReduce = 3
@@ -220,7 +203,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 		if err := doReduce(reply, countReduce, dir); err != nil {
 			t.Fatalf("doReduce %d: %v", y, err)
 		}
-		out := readOrEmpty(t, "mr-out-"+strconv.Itoa(y))
+		out := readOrEmpty(t, filepath.Join(dir, "mr-out-"+strconv.Itoa(y)))
 		for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
 			if line == "" {
 				continue // an empty output file
@@ -251,7 +234,6 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 // incomplete fails instead of producing a partial result.
 func TestDoReduceMissingIntermediate(t *testing.T) {
 	dir := t.TempDir()
-	chdirTo(t, dir)
 	input := filepath.Join(dir, "input.txt")
 	if err := os.WriteFile(input, []byte("a b"), 0o644); err != nil {
 		t.Fatal(err)
@@ -264,7 +246,7 @@ func TestDoReduceMissingIntermediate(t *testing.T) {
 	if err == nil {
 		t.Fatal("doReduce with a missing mr-1-0: want an error, got nil")
 	}
-	if got := readOrEmpty(t, "mr-out-0"); got != "" {
+	if got := readOrEmpty(t, filepath.Join(dir, "mr-out-0")); got != "" {
 		t.Fatalf("mr-out-0 written despite the error: %q", got)
 	}
 	noTempFiles(t, dir)
@@ -274,15 +256,14 @@ func TestDoReduceMissingIntermediate(t *testing.T) {
 // not damage the output of an earlier successful attempt.
 func TestDoReduceFailureKeepsOldOutput(t *testing.T) {
 	dir := t.TempDir()
-	chdirTo(t, dir)
-	if err := os.WriteFile("mr-out-0", []byte("good output\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "mr-out-0"), []byte("good output\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// No intermediate files at all: the reduce task must fail.
 	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir); err == nil {
 		t.Fatal("want an error, got nil")
 	}
-	if got := readOrEmpty(t, "mr-out-0"); got != "good output\n" {
+	if got := readOrEmpty(t, filepath.Join(dir, "mr-out-0")); got != "good output\n" {
 		t.Fatalf("old output changed to %q", got)
 	}
 }

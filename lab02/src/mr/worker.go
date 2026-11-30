@@ -41,8 +41,7 @@ func ihash(key string) int {
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
-	
-	
+
 	// Your worker implementation here.
 	//
 	dir := "."
@@ -63,14 +62,14 @@ func Worker(mapf func(string, string) []KeyValue,
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(MapTask, reply.TaskID)
+			reportTask(MapTask, reply.TaskID, reply.Attempt)
 
 		case ReduceTask:
 			if err := doReduce(reply, reducef, dir); err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			reportTask(ReduceTask, reply.TaskID)
+			reportTask(ReduceTask, reply.TaskID, reply.Attempt)
 
 		case WaitTask:
 			// Nothing to do yet (for example, the last map tasks are still
@@ -156,7 +155,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 
 // doReduce runs reduce task reply.TaskID: it reads bucket Y from every map
 // task (mr-0-Y ... mr-(NMap-1)-Y), sorts the pairs by key, calls reducef once
-// per distinct key, and writes the results to mr-out-Y.
+// per distinct key, and writes the results to dir/mr-out-Y.
 func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir string) error {
 	// Read every intermediate key/value pair for this bucket
 	var kva []KeyValue
@@ -167,14 +166,14 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 			return fmt.Errorf("opening %v: %w", name, err)
 		}
 
-			kva = append(kva, f...)
+		kva = append(kva, f...)
 	}
 
 	//then sort
 
 	sort.Sort(ByKey(kva))
 
-	tmp, err := os.CreateTemp(".", "mr-tmp-*")
+	tmp, err := os.CreateTemp(dir, "mr-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -213,7 +212,7 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 	}
 
 	// Atomic renaming: readers see either no mr-out-Y or the complete one.
-	final := fmt.Sprintf("mr-out-%d", reply.TaskID)
+	final := filepath.Join(dir, fmt.Sprintf("mr-out-%d", reply.TaskID))
 	if err := os.Rename(tmp.Name(), final); err != nil {
 		return err
 	}
@@ -222,11 +221,11 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 	return nil
 }
 
-// helper for doReduce 
+// helper for doReduce
 // reads every key/value pair from one intermediate file. Unlike
 // stopping at the first decode error, it tells the normal end of the file
 // (io.EOF) apart from a corrupt file, which would otherwise drop data silently.
-func reduceHelper (name string) ([]KeyValue, error) {
+func reduceHelper(name string) ([]KeyValue, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
@@ -247,11 +246,12 @@ func reduceHelper (name string) ([]KeyValue, error) {
 		kva = append(kva, kv)
 	}
 }
+
 // reportTask tells the coordinator that a task is finished. If the call fails,
 // the coordinator has probably exited; the next RequestTask will notice that
 // and end the worker.
-func reportTask(taskType TaskType, taskID int) {
-	args := ReportTaskArgs{Type: taskType, TaskID: taskID}
+func reportTask(taskType TaskType, taskID int, attempt int) {
+	args := ReportTaskArgs{Type: taskType, TaskID: taskID, Attempt: attempt}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
 }
