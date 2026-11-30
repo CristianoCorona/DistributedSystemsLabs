@@ -22,6 +22,13 @@ because each reduce task reads the output of all map tasks.
 |---|---|---|
 | `Coordinator.RequestTask` | it is ready for work | `MapTask`, `ReduceTask`, `WaitTask` or `ExitTask`, plus the fields that task needs |
 | `Coordinator.ReportTask` | all output files of its task have been renamed to their final names | empty |
+| `Coordinator.ReportFetchFailure` | a reduce task could not fetch a map's output, even after retrying | empty |
+
+Served by each worker, called by reducers:
+
+| RPC | Called when | Reply |
+|---|---|---|
+| `Worker.FetchIntermediate` | a reduce task needs `mr-X-Y` | the file's bytes, or the error (missing file included) |
 
 Every request and report carries the worker's `WorkerID`
 (`hostname-pid-random`, chosen once at startup). The coordinator records
@@ -31,15 +38,62 @@ reporter's own `Addr`, which the coordinator stores in the task
 because in 2.2 a restarted coordinator may receive a report for an old
 assignment from a worker it has never seen.
 
-For part 2.1 some fields and types are already declared but not used yet:
-`RequestTaskArgs.Addr` and `ReportTaskArgs.Addr` (always empty),
-`RequestTaskReply.Content` and
-`MapAddrs`, `ReportTaskArgs.Output`, and the types of the
-`Coordinator.ReportFetchFailure` and `Worker.FetchIntermediate` RPCs (no
-handler or server yet). Their meaning is in the 2.1 design doc. One rule
-for the `ReportFetchFailure` handler (merge 2): a report with an empty
-`Addr` never resets map tasks. A reset clears `task.addr` to `""`, so an
-empty address would otherwise match every map task already reset.
+A map task's reply carries its input in `Content`: `MakeCoordinator`
+reads every input file once (`loadInputs`), so workers need no copy of the
+inputs, and `RequestTask` does no disk I/O under the lock. `newCoordinator`
+stays I/O-free for the unit tests. A reduce task's reply carries
+`MapAddrs[X]`, the address that serves `mr-X-Y`. `ReportTaskArgs.Output`
+is declared but not used yet (output upload, merge 3).
+
+## Fetching and worker failures
+
+Intermediate files stay in the worker's `MR_DATA_DIR`. Every worker serves
+them with `Worker.FetchIntermediate`, on its own `rpc.Server` (the
+coordinator uses the default one), at `MR_WORKER_ADDR`. This happens in
+every mode, so `test-mr.sh` exercises the same path as a multi-machine run.
+A reducer fetches `mr-X-Y` from `MapAddrs[X]` and decodes it in memory. A
+fetch is tried 3 times, 1 s apart; each try has a 1 s connect timeout and a
+10 s limit for the whole call. A refused connection is not retried: nobody
+listens on that port any more.
+
+If the fetch fails, the reducer uses its own `MR_DATA_DIR/mr-X-Y` if it
+exists. That is the case when it ran map X itself, or when the directory is
+shared, as in `test-mr.sh`. Any copy is correct, because map is
+deterministic and files are renamed atomically. The fetch still comes
+first, so `test-mr.sh` keeps using the fetch path. Only when there is no
+local copy does the reducer send `ReportFetchFailure` and drop the task
+without reporting it. With `MR_VERBOSE=1` the worker logs each fallback.
+
+Without the fallback, `test-mr.sh` failed: in its crash test almost every
+worker dies, every lost holder made its maps run again, and the test took
+89 to 141 s against the script's 120 s limit (35 to 52 s on the basic
+version).
+
+**Each worker must start with an empty `MR_DATA_DIR`.** The fallback
+trusts any `mr-X-Y` it finds, so a file left by an earlier job (other
+inputs or another app) would be used silently. `test-mr.sh` removes
+`mr-*` before every test.
+
+`ReportFetchFailure` follows the event table of the 2.1 design doc:
+
+| Report | Coordinator action |
+|---|---|
+| stale attempt, or the reduce task is done | nothing |
+| current attempt, `Addr` empty or different from `mapTasks[MapID].addr` | the reduce task goes back to `idle` |
+| current attempt, `Addr` equal to `mapTasks[MapID].addr` | also: every map task done at `Addr` goes back to `idle` with `addr` cleared, and the holder's `resets` grows by one |
+
+An empty `Addr` never resets map tasks: a reset clears `task.addr` to `""`,
+so an empty address would otherwise match every map task already reset.
+After a reset `mapsDone < len(mapTasks)`, so `RequestTask` hands out maps
+again before any reduce. The job is done when every reduce task is done,
+even if some maps were reset in the meantime (for example, an old attempt
+of the freed reduce task reported done): `Done()` returns true and
+`RequestTask` answers `ExitTask`, so those maps never run again. Map tasks
+count for `Done()` only when there are no reduce tasks. Map tasks still in progress on the lost holder are
+left to the 10 s timeout. No worker is excluded. When the same worker's
+maps are reset a second time, the coordinator always logs an error that
+names it and points at the security group: a dead worker gets no new maps,
+so it was alive but unreachable.
 
 ## Transport
 
@@ -49,6 +103,21 @@ where workers dial, and both sides call it. If `MR_COORDINATOR` is set
 run on different machines. If it is unset or empty, it is the UNIX socket
 from `coordinatorSock()`, as in the basic part; `test-mr.sh` uses this mode.
 It is an environment variable, not a flag, because `src/main` cannot change.
+
+The worker also reads:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `MR_WORKER_ADDR` | address the file server listens on; the worker advertises the address actually bound (`listener.Addr()`), never port 0 | `127.0.0.1:0` |
+| `MR_DATA_DIR` | directory for this worker's `mr-X-Y` and `mr-out-Y` files; must be empty when the worker starts | `.` |
+
+If `MR_COORDINATOR` names another machine (not loopback, not `localhost`)
+and the advertised address is loopback or unspecified (`0.0.0.0`, `::`),
+the worker refuses to start: reducers on other machines could not reach it.
+
+`MR_VERBOSE=1` makes the coordinator log every task assignment (with
+"reassigned after timeout" when it is), every fetch failure and every map
+reset. Without it nothing extra is printed, except the second-reset error.
 
 ## Decisions
 
@@ -73,7 +142,7 @@ It is an environment variable, not a flag, because `src/main` cannot change.
 | Atomic writes | temporary file in the same directory, then `os.Rename` | a rename within one directory is atomic and replaces the old file: readers see the old version or the new one, never a partial one |
 | Temporary file names | `mr-tmp-<random>` | never match `mr-X-Y` or `mr-out*`; `test-mr.sh` reads every `mr-out*` file, so a leftover named `mr-out-0.tmp...` from a crashed worker would corrupt its check |
 | `fsync` before rename | not done | the failures we handle are process crashes, and the OS keeps written data after a process dies; `fsync` protects against machine crashes (relevant for the coordinator's state in 2.2) |
-| Output directory | a `dir` parameter (`"."` in production) | unit tests write into a temporary directory; in 2.1 the worker may keep its files in its own directory |
+| Output directory | a `dir` parameter (`MR_DATA_DIR`, default `"."`, in production) | unit tests write into a temporary directory; each worker can keep its files in its own directory |
 | Reporting | `doMap` and `doReduce` never report; the caller reports only if it returned `nil` | a failed task is simply not reported, and the coordinator re-assigns it after the timeout |
 
 ## Assumptions the worker must respect

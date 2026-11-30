@@ -11,6 +11,11 @@ package mr
 //
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -329,5 +334,275 @@ func TestMapReportRecordsAddr(t *testing.T) {
 	}
 	if got := c.mapTasks[0].addr; got != "h2:1" {
 		t.Fatalf("addr = %q, want %q (the first reporter)", got, "h2:1")
+	}
+}
+
+// fetchFailure sends a ReportFetchFailure to c, as a reducer would.
+func fetchFailure(t *testing.T, c *Coordinator, reduceID, attempt, mapID int, addr string) {
+	t.Helper()
+	args := ReportFetchFailureArgs{WorkerID: "reducer", ReduceID: reduceID, Attempt: attempt, MapID: mapID, Addr: addr}
+	if err := c.ReportFetchFailure(&args, &ReportFetchFailureReply{}); err != nil {
+		t.Fatalf("ReportFetchFailure(%+v) returned error: %v", args, err)
+	}
+}
+
+// reducePhase builds a coordinator whose map task x was run and reported by
+// worker "w-"+holders[x] at address holders[x], so the job is in the reduce
+// phase. Reduce task 0 is then handed out (attempt 1).
+func reducePhase(t *testing.T, holders []string, nReduce int) *Coordinator {
+	t.Helper()
+	c := newCoordinator(make([]string, len(holders)), nReduce)
+	for x, addr := range holders {
+		requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w-" + addr, Addr: addr}) // gets map x
+		args := ReportTaskArgs{WorkerID: "w-" + addr, Addr: addr, Type: MapTask, TaskID: x, Attempt: 1}
+		if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := request(t, c, t0); r.Type != ReduceTask || r.TaskID != 0 || r.Attempt != 1 {
+		t.Fatalf("want reduce 0 attempt 1, got %v %d attempt %d", r.Type, r.TaskID, r.Attempt)
+	}
+	return c
+}
+
+// checkAddrInvariants checks invariants 1 and 5 of the 2.1 design doc: a
+// done map task's addr names the worker that reported it (here, a non-empty
+// address of a worker the coordinator knows), and a map task that is not
+// done has an empty addr.
+func checkAddrInvariants(t *testing.T, c *Coordinator) {
+	t.Helper()
+	known := map[string]bool{}
+	for _, w := range c.workers {
+		known[w.addr] = true
+	}
+	for x, m := range c.mapTasks {
+		if m.state == done && (m.addr == "" || !known[m.addr]) {
+			t.Errorf("invariant 1: done map %d has addr %q, not a reporter's", x, m.addr)
+		}
+		if m.state != done && m.addr != "" {
+			t.Errorf("invariant 5: map %d is not done but has addr %q", x, m.addr)
+		}
+	}
+}
+
+// TestFetchFailureResetsHolderMaps: a current reduce attempt that cannot
+// fetch from the holder frees its reduce task and resets every map done at
+// that address (and only those); maps are then handed out again first.
+func TestFetchFailureResetsHolderMaps(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1", "h1:1", "h2:1"}, 2)
+
+	fetchFailure(t, c, 0, 1, 0, "h1:1")
+
+	if s := c.reduceTasks[0].state; s != idle {
+		t.Errorf("reduce 0 state = %v, want idle", s)
+	}
+	for x, want := range []taskState{idle, idle, done} {
+		if s := c.mapTasks[x].state; s != want {
+			t.Errorf("map %d state = %v, want %v", x, s, want)
+		}
+	}
+	if c.mapsDone != 1 {
+		t.Errorf("mapsDone = %d, want 1", c.mapsDone)
+	}
+	if r := c.workers["w-h1:1"].resets; r != 1 {
+		t.Errorf("resets of the holder = %d, want 1", r)
+	}
+	if r := c.workers["w-h2:1"].resets; r != 0 {
+		t.Errorf("resets of another worker = %d, want 0", r)
+	}
+	checkAddrInvariants(t, c)
+	if r := request(t, c, t0); r.Type != MapTask {
+		t.Errorf("after the reset, want a map task first, got %v", r.Type)
+	}
+}
+
+// TestFetchFailureStaleAttempt: a report from a replaced attempt, or for a
+// reduce task already done, changes nothing, even with the holder's address.
+func TestFetchFailureStaleAttempt(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 2)
+	late := t0.Add(taskTimeout + time.Second)
+	if r := request(t, c, late); r.Type != ReduceTask || r.TaskID != 0 || r.Attempt != 2 {
+		t.Fatalf("want reduce 0 reassigned as attempt 2, got %v %d attempt %d", r.Type, r.TaskID, r.Attempt)
+	}
+
+	fetchFailure(t, c, 0, 1, 0, "h1:1") // attempt 1 was replaced
+	if s := c.reduceTasks[0].state; s != inProgress {
+		t.Errorf("reduce 0 state = %v, want inProgress (attempt 2 still runs)", s)
+	}
+	if c.mapsDone != 1 || c.mapTasks[0].addr != "h1:1" {
+		t.Errorf("map 0 changed by a stale report: %+v", c.mapTasks[0])
+	}
+
+	report(t, c, ReduceTask, 0, 2)
+	fetchFailure(t, c, 0, 2, 0, "h1:1") // reduce 0 is done
+	if c.reduceTasks[0].state != done || c.mapsDone != 1 {
+		t.Errorf("a report for a done reduce changed the state")
+	}
+	checkAddrInvariants(t, c)
+}
+
+// TestFetchFailureDifferentAddr is invariant 4 of the design doc: a fetch
+// failure for an address that no longer holds the map changes no map task,
+// but frees the reporter's reduce task if its attempt is current.
+func TestFetchFailureDifferentAddr(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1", "h2:1"}, 1)
+
+	fetchFailure(t, c, 0, 1, 0, "h9:1")
+
+	if s := c.reduceTasks[0].state; s != idle {
+		t.Errorf("reduce 0 state = %v, want idle", s)
+	}
+	if c.mapsDone != 2 || c.mapTasks[0].addr != "h1:1" {
+		t.Errorf("map 0 changed by a different address: %+v", c.mapTasks[0])
+	}
+	checkAddrInvariants(t, c)
+}
+
+// TestFetchFailureEmptyAddr: an empty Addr never resets maps, even when a
+// done map task's addr is also empty (here: reported without an address).
+func TestFetchFailureEmptyAddr(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	request(t, c, t0)
+	report(t, c, MapTask, 0, 1) // no Addr: map 0 is done with addr ""
+	if r := request(t, c, t0); r.Type != ReduceTask {
+		t.Fatalf("want reduce 0, got %v", r.Type)
+	}
+
+	fetchFailure(t, c, 0, 1, 0, "")
+
+	if s := c.reduceTasks[0].state; s != idle {
+		t.Errorf("reduce 0 state = %v, want idle", s)
+	}
+	if c.mapTasks[0].state != done || c.mapsDone != 1 {
+		t.Errorf("map 0 reset by an empty Addr: %+v", c.mapTasks[0])
+	}
+}
+
+// TestFetchFailureAlreadyResetMap: once the holder's maps were reset, a
+// second report naming the same address (from another reducer) only frees
+// that reducer's task: addr was cleared, so nothing matches it any more.
+func TestFetchFailureAlreadyResetMap(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1", "h2:1"}, 2)
+	if r := request(t, c, t0); r.Type != ReduceTask || r.TaskID != 1 {
+		t.Fatalf("want reduce 1, got %v %d", r.Type, r.TaskID)
+	}
+
+	fetchFailure(t, c, 0, 1, 0, "h1:1") // resets map 0
+	fetchFailure(t, c, 1, 1, 0, "h1:1") // stale address now
+
+	if s := c.reduceTasks[1].state; s != idle {
+		t.Errorf("reduce 1 state = %v, want idle", s)
+	}
+	if r := c.workers["w-h1:1"].resets; r != 1 {
+		t.Errorf("resets = %d, want 1 (the second report must not count)", r)
+	}
+	if c.mapsDone != 1 || c.mapTasks[1].state != done {
+		t.Errorf("map 1 (held at h2:1) changed: %+v", c.mapTasks[1])
+	}
+	checkAddrInvariants(t, c)
+}
+
+// TestSecondResetLogsError: when the maps of the same worker are reset a
+// second time, the coordinator logs an error naming it, even without
+// MR_VERBOSE.
+func TestSecondResetLogsError(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	c := reducePhase(t, []string{"h1:1"}, 1)
+	fetchFailure(t, c, 0, 1, 0, "h1:1") // first reset: no error
+	if buf.Len() != 0 {
+		t.Fatalf("first reset logged %q, want nothing", buf.String())
+	}
+
+	// The same worker runs map 0 again, then reduce 0 fails on it again.
+	if r := requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w-h1:1", Addr: "h1:1"}); r.Type != MapTask {
+		t.Fatalf("want map 0 again, got %v", r.Type)
+	}
+	args := ReportTaskArgs{WorkerID: "w-h1:1", Addr: "h1:1", Type: MapTask, TaskID: 0, Attempt: 2}
+	if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
+		t.Fatal(err)
+	}
+	r := request(t, c, t0)
+	fetchFailure(t, c, 0, r.Attempt, 0, "h1:1")
+
+	if c.workers["w-h1:1"].resets != 2 {
+		t.Fatalf("resets = %d, want 2", c.workers["w-h1:1"].resets)
+	}
+	if out := buf.String(); !strings.Contains(out, "w-h1:1") || !strings.Contains(out, "security group") {
+		t.Fatalf("second reset logged %q, want an error naming the worker and the security group", out)
+	}
+}
+
+// TestRequestTaskSendsContentAndMapAddrs: a map task carries its input from
+// memory, and a reduce task carries the address of every map's output.
+func TestRequestTaskSendsContentAndMapAddrs(t *testing.T) {
+	c := newCoordinator([]string{"a.txt", "b.txt"}, 1)
+	c.mapTasks[0].content = []byte("alpha")
+	c.mapTasks[1].content = []byte("beta")
+
+	addrs := []string{"h1:1", "h2:1"}
+	for _, addr := range addrs {
+		r := requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w-" + addr, Addr: addr})
+		if want := c.mapTasks[r.TaskID].content; string(r.Content) != string(want) {
+			t.Errorf("map %d: Content = %q, want %q", r.TaskID, r.Content, want)
+		}
+		args := ReportTaskArgs{WorkerID: "w-" + addr, Addr: addr, Type: MapTask, TaskID: r.TaskID, Attempt: r.Attempt}
+		c.ReportTask(&args, &ReportTaskReply{})
+	}
+
+	r := request(t, c, t0)
+	if r.Type != ReduceTask || len(r.MapAddrs) != 2 || r.MapAddrs[0] != addrs[0] || r.MapAddrs[1] != addrs[1] {
+		t.Fatalf("reduce reply: %v with MapAddrs %q, want %q", r.Type, r.MapAddrs, addrs)
+	}
+}
+
+// TestLoadInputs: every input is read into its map task; an unreadable one
+// is an error that names the file.
+func TestLoadInputs(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(a, []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newCoordinator([]string{a}, 1)
+	if err := loadInputs(c); err != nil {
+		t.Fatalf("loadInputs: %v", err)
+	}
+	if got := string(c.mapTasks[0].content); got != "alpha" {
+		t.Errorf("content = %q, want %q", got, "alpha")
+	}
+
+	missing := filepath.Join(dir, "missing.txt")
+	err := loadInputs(newCoordinator([]string{a, missing}, 1))
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("loadInputs with a missing file: got %v, want an error naming %s", err, missing)
+	}
+}
+
+// TestAllReducesDoneEndsJob: once every reduce task is done the job is done,
+// even if a fetch failure reset map tasks in the meantime. Here attempt 2 of
+// reduce 0 reports a fetch failure (maps reset), then the timed-out attempt 1
+// reports done: the reset maps must not run again.
+func TestAllReducesDoneEndsJob(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 1)
+	late := t0.Add(taskTimeout + time.Second)
+	if r := request(t, c, late); r.Type != ReduceTask || r.Attempt != 2 {
+		t.Fatalf("want reduce 0 attempt 2, got %v attempt %d", r.Type, r.Attempt)
+	}
+
+	fetchFailure(t, c, 0, 2, 0, "h1:1") // resets map 0
+	if c.mapsDone != 0 {
+		t.Fatalf("mapsDone = %d, want 0 after the reset", c.mapsDone)
+	}
+	report(t, c, ReduceTask, 0, 1) // the old attempt finishes anyway
+
+	if !c.Done() {
+		t.Error("every reduce task is done, but Done() is false")
+	}
+	if r := request(t, c, late); r.Type != ExitTask {
+		t.Errorf("every reduce task is done, but RequestTask answered %v, want ExitTask", r.Type)
 	}
 }

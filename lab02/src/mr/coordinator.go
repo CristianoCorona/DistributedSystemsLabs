@@ -1,6 +1,7 @@
 package mr
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ type task struct {
 	filename string // input file; only used for map tasks
 	attempt  int    // how many times a task has been handed out
 	addr     string // map only: where the done output can be fetched, set by the map report
+	content  []byte // map only: the input file's contents, read once by loadInputs
 }
 
 // run describes one attempt of a task. It is a struct of its own so that 2.3
@@ -56,6 +58,7 @@ type Coordinator struct {
 	now         func() time.Time //the clock: time.Now, or a fake clock in tests.
 
 	workers map[string]workerInfo // every worker that asked for work, by WorkerID
+	verbose bool                  // MR_VERBOSE=1: log assignments, fetch failures and map resets
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -81,8 +84,11 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 	now := c.now()
 
 	switch {
+	case c.jobDone(): // checked first: maps reset after the last reduce finished need no re-run
+		reply.Type = ExitTask
+
 	case c.mapsDone < len(c.mapTasks): // map phase: some map task is not done yet
-		id := c.pickTask(c.mapTasks, now, args.WorkerID)
+		id, late := c.pickTask(c.mapTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all maps taken, some still running
 			return nil
@@ -90,10 +96,12 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Type = MapTask
 		reply.TaskID = id
 		reply.FileName = c.mapTasks[id].filename
+		reply.Content = c.mapTasks[id].content // already in memory: no disk I/O under c.mu
 		reply.Attempt = c.mapTasks[id].attempt
+		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, late)
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
-		id := c.pickTask(c.reduceTasks, now, args.WorkerID)
+		id, late := c.pickTask(c.reduceTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all reduces taken, some still running
 			return nil
@@ -101,8 +109,14 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Type = ReduceTask
 		reply.TaskID = id
 		reply.Attempt = c.reduceTasks[id].attempt
+		// Every map is done in this phase, so every addr is set.
+		reply.MapAddrs = make([]string, len(c.mapTasks))
+		for x := range c.mapTasks {
+			reply.MapAddrs[x] = c.mapTasks[x].addr
+		}
+		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, late)
 
-	default: // every task is done
+	default: // every task is done (already caught by jobDone)
 		reply.Type = ExitTask
 	}
 	return nil
@@ -110,19 +124,33 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 
 // pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none.
 // Also counts attempt, and records worker as the one running the new attempt.
-func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) int {
+// late is true when the task is taken back from an attempt that timed out.
+func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id int, late bool) {
 
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
 		if t.state == idle ||
 			(t.state == inProgress && now.Sub(t.current.startTime) > taskTimeout) {
+			late = t.state == inProgress // checked before the state is overwritten
 			t.state = inProgress
 			t.current = run{worker: worker, startTime: now} // replaces the late attempt, if any
 			t.attempt++
-			return i
+			return i, late
 		}
 	}
-	return -1
+	return -1, false
+}
+
+// logAssign logs one task assignment when MR_VERBOSE=1.
+func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, late bool) {
+	if !c.verbose {
+		return
+	}
+	why := ""
+	if late {
+		why = " (reassigned after timeout)"
+	}
+	log.Printf("coordinator: %v %d attempt %d -> worker %s%s", typ, id, attempt, worker, why)
 }
 
 // ReportTask is called by a worker that finished a task. Reports for tasks
@@ -160,6 +188,73 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 	return nil
 }
 
+// ReportFetchFailure is called by a reducer that could not fetch the output
+// of map MapID from Addr, even after retrying. It follows the event table of
+// the 2.1 design doc:
+//   - a report from the current attempt of an unfinished reduce task frees
+//     that task (the reducer has dropped it), so it does not wait 10 s;
+//   - if, in addition, Addr is still the holder of map MapID, the holder's
+//     output is lost: every map task done at Addr goes back to idle, so
+//     RequestTask hands out maps again before any reduce.
+//
+// Anything else is stale and changes nothing. An empty Addr never resets
+// maps: a reset clears task.addr to "", and "" must never match it.
+func (c *Coordinator) ReportFetchFailure(args *ReportFetchFailureArgs, reply *ReportFetchFailureReply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if args.ReduceID < 0 || args.ReduceID >= len(c.reduceTasks) ||
+		args.MapID < 0 || args.MapID >= len(c.mapTasks) {
+		return nil // invalid ids: ignore, as ReportTask does
+	}
+	c.logf("coordinator: worker %s could not fetch map %d from %s (reduce %d attempt %d)",
+		args.WorkerID, args.MapID, args.Addr, args.ReduceID, args.Attempt)
+	r := &c.reduceTasks[args.ReduceID]
+	if r.state == done || r.attempt != args.Attempt {
+		return nil // stale: that attempt was already replaced, or the task finished
+	}
+	r.state = idle // the reducer dropped it; it can be handed out right away
+
+	if args.Addr == "" || args.Addr != c.mapTasks[args.MapID].addr {
+		return nil // stale address: map MapID was already reset or redone elsewhere
+	}
+	n := 0
+	for x := range c.mapTasks {
+		m := &c.mapTasks[x]
+		if m.state == done && m.addr == args.Addr {
+			m.state = idle
+			m.addr = "" // so a later report with the same Addr cannot reset it again
+			c.mapsDone--
+			n++
+		}
+	}
+	c.logf("coordinator: reset %d map tasks held at %s", n, args.Addr)
+
+	// Count the reset for the worker at Addr. A dead worker gets no new maps,
+	// so a second reset proves it was alive but unreachable by the reducers.
+	for id, w := range c.workers {
+		if w.addr != args.Addr {
+			continue
+		}
+		w.resets++
+		c.workers[id] = w
+		if w.resets == 2 {
+			log.Printf("coordinator: ERROR: the map output of worker %s (%s) was lost twice, "+
+				"but the worker is still alive: reducers cannot reach it. Check that the "+
+				"security group (or firewall) allows the worker port, not only the coordinator port.",
+				id, args.Addr)
+		}
+	}
+	return nil
+}
+
+// logf logs a line only when MR_VERBOSE=1.
+func (c *Coordinator) logf(format string, args ...interface{}) {
+	if c.verbose {
+		log.Printf(format, args...)
+	}
+}
+
 // start a thread that listens for RPCs from worker.go, on the address
 // returned by coordinatorAddr().
 func (c *Coordinator) server() {
@@ -181,7 +276,19 @@ func (c *Coordinator) server() {
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.mapsDone == len(c.mapTasks) && c.reducesDone == len(c.reduceTasks)
+	return c.jobDone()
+}
+
+// jobDone reports whether the job is finished; the caller holds c.mu. The
+// job's output is the reduce output, so once every reduce task is done the
+// job is done, even if a fetch failure reset some map tasks in the meantime
+// (re-running them would be useless work). Map tasks count only when there
+// are no reduce tasks.
+func (c *Coordinator) jobDone() bool {
+	if len(c.reduceTasks) > 0 {
+		return c.reducesDone == len(c.reduceTasks)
+	}
+	return c.mapsDone == len(c.mapTasks)
 }
 
 func newCoordinator(files []string, nReduce int) *Coordinator {
@@ -191,6 +298,7 @@ func newCoordinator(files []string, nReduce int) *Coordinator {
 		nReduce:     nReduce,
 		now:         time.Now,
 		workers:     map[string]workerInfo{},
+		verbose:     os.Getenv("MR_VERBOSE") == "1",
 	}
 
 	for i, f := range files {
@@ -199,11 +307,29 @@ func newCoordinator(files []string, nReduce int) *Coordinator {
 	return c
 }
 
+// loadInputs reads every input file once, before the server starts, so that
+// RequestTask can send a map task's input from memory (no disk I/O under
+// c.mu). It is kept out of newCoordinator, which stays I/O-free for the unit
+// tests. It returns an error naming the first file it cannot read.
+func loadInputs(c *Coordinator) error {
+	for i := range c.mapTasks {
+		data, err := os.ReadFile(c.mapTasks[i].filename)
+		if err != nil {
+			return fmt.Errorf("reading input %v: %w", c.mapTasks[i].filename, err)
+		}
+		c.mapTasks[i].content = data
+	}
+	return nil
+}
+
 // create a Coordinator.
 // main/mrcoordinator.go calls this function.
 // nReduce is the number of reduce tasks to use.
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	c := newCoordinator(files, nReduce)
+	if err := loadInputs(c); err != nil {
+		log.Fatalf("coordinator: %v", err) // workers cannot read the inputs themselves
+	}
 	c.server()
 	return c
 }
