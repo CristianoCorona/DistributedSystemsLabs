@@ -3,6 +3,7 @@ package mr
 import (
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/rpc"
@@ -38,14 +39,17 @@ type task struct {
 // run describes one attempt of a task. It is a struct of its own so that 2.3
 // can keep several attempts of the same task (speculative copies).
 type run struct {
-	worker    string    // WorkerID of the worker running this attempt
-	startTime time.Time // when the attempt was handed out
+	worker         string    // WorkerID of the worker running this attempt
+	startTime      time.Time // when the attempt was handed out
+	lastReportTime time.Time // when the worker last reported progress
+	progress       float64   // 0.0 to 1.0, as reported by the worker
 }
 
 // workerInfo is what the coordinator knows about one worker, by WorkerID.
 type workerInfo struct {
-	addr   string // file server address, as last sent in RequestTask
-	resets int    // how many times its done maps were reset (always 0 for now)
+	addr             string  // file server address, as last sent in RequestTask
+	resets           int     // how many times its done maps were reset (always 0 for now)
+	progressScoreSum float64 // sum of progress scores reported by this worker
 }
 
 type Coordinator struct {
@@ -59,6 +63,11 @@ type Coordinator struct {
 
 	workers map[string]workerInfo // every worker that asked for work, by WorkerID
 	verbose bool                  // MR_VERBOSE=1: log assignments, fetch failures and map resets
+
+	speculativeTasks  int     // how many tasks are currently running speculatively
+	speculativeCap    int     // how many tasks can run speculatively at the same time
+	slowNodeThreshold float64 // a worker with a progress score above this is considered slow
+	slowTaskThreshold float64 // a task with a progress rate below this is considered slow
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -127,18 +136,57 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 // late is true when the task is taken back from an attempt that timed out.
 func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id int, late bool) {
 
+	// First try to find an idle task
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
-		if t.state == idle ||
-			(t.state == inProgress && now.Sub(t.current.startTime) > taskTimeout) {
-			late = t.state == inProgress // checked before the state is overwritten
+		if t.state == idle {
 			t.state = inProgress
-			t.current = run{worker: worker, startTime: now} // replaces the late attempt, if any
+			t.current = run{worker: worker, startTime: now, lastReportTime: now} // replaces the late attempt, if any
 			t.attempt++
-			return i, late
+			return i, false
+		}
+	}
+
+	// Then try to find a task that is in progress but has timed out.
+	for i := range tasks {
+		t := &tasks[i] // pointer, so the changes below modify the slice element
+		if t.state == inProgress && now.Sub(t.current.lastReportTime) > taskTimeout {
+			t.current = run{worker: worker, startTime: now, lastReportTime: now} // replaces the late attempt, if any
+			t.attempt++
+			return i, true
+		}
+	}
+
+	// Then try to find a task that is eligible for speculative execution (in progress but not timed out).
+	if c.speculativeTasks >= c.speculativeCap ||
+		c.workers[worker].progressScoreSum <= c.slowNodeThreshold {
+		return -1, false // too many speculative tasks already or the worker is too slow
+	}
+
+	for i := range tasks {
+		t := &tasks[i] // pointer, so the changes below modify the slice element
+		if t.state == inProgress && c.isSlowTask(t, now) {
+			t.state = inProgress
+			t.current = run{worker: worker, startTime: now} // replaces the slow attempt, if any
+			t.attempt++
+			return i, true
 		}
 	}
 	return -1, false
+}
+
+func (c *Coordinator) isSlowTask(t *task, now time.Time) bool {
+	if t.state != inProgress {
+		return false
+	}
+
+	elapsed := now.Sub(t.current.startTime).Seconds()
+	if elapsed <= 0 {
+		return false
+	}
+
+	progressRate := t.current.progress / elapsed
+	return progressRate < c.slowTaskThreshold
 }
 
 // logAssign logs one task assignment when MR_VERBOSE=1.
@@ -174,6 +222,9 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 			c.mapTasks[args.TaskID].state = done
 			c.mapTasks[args.TaskID].addr = args.Addr // the reporter has the files
 			c.mapsDone++
+			workerInfo := c.workers[args.WorkerID]
+			workerInfo.progressScoreSum = math.Ceil(workerInfo.progressScoreSum)
+			c.workers[args.WorkerID] = workerInfo
 		}
 
 	case ReduceTask:
@@ -182,6 +233,8 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 		}
 		if c.reduceTasks[args.TaskID].state != done {
 			c.reduceTasks[args.TaskID].state = done
+			workerInfo := c.workers[args.WorkerID]
+			workerInfo.progressScoreSum = math.Ceil(workerInfo.progressScoreSum)
 			c.reducesDone++
 		}
 	}
@@ -255,6 +308,33 @@ func (c *Coordinator) logf(format string, args ...interface{}) {
 	}
 }
 
+func (c *Coordinator) ReportTaskProgress(args *ReportProgressArgs, reply *ReportProgressReply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	var tasks []task
+	switch args.Type {
+	case MapTask:
+		tasks = c.mapTasks
+	case ReduceTask:
+		tasks = c.reduceTasks
+	}
+	task := &tasks[args.TaskID]
+
+	if task.current.worker != args.WorkerID || task.attempt != args.Attempt {
+		return nil // stale report: the task was reassigned to another worker or attempt
+	}
+
+	task.current.progress = args.Progress
+	task.current.lastReportTime = now
+	workerInfo := c.workers[args.WorkerID]
+	workerInfo.progressScoreSum = math.Floor(workerInfo.progressScoreSum) + args.Progress
+	c.workers[args.WorkerID] = workerInfo
+
+	return nil
+}
+
 // start a thread that listens for RPCs from worker.go, on the address
 // returned by coordinatorAddr().
 func (c *Coordinator) server() {
@@ -293,12 +373,15 @@ func (c *Coordinator) jobDone() bool {
 
 func newCoordinator(files []string, nReduce int) *Coordinator {
 	c := &Coordinator{
-		mapTasks:    make([]task, len(files)),
-		reduceTasks: make([]task, nReduce), // all idle: the zero value of taskState
-		nReduce:     nReduce,
-		now:         time.Now,
-		workers:     map[string]workerInfo{},
-		verbose:     os.Getenv("MR_VERBOSE") == "1",
+		mapTasks:          make([]task, len(files)),
+		reduceTasks:       make([]task, nReduce), // all idle: the zero value of taskState
+		nReduce:           nReduce,
+		now:               time.Now,
+		workers:           map[string]workerInfo{},
+		verbose:           os.Getenv("MR_VERBOSE") == "1",
+		speculativeCap:    2,
+		slowNodeThreshold: 2,
+		slowTaskThreshold: 0.1,
 	}
 
 	for i, f := range files {

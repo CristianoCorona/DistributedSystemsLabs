@@ -98,17 +98,18 @@ func Worker(mapf func(string, string) []KeyValue,
 
 		switch reply.Type {
 		case MapTask:
-			if err := doMap(reply, mapf, dir); err != nil {
+			if err := doMap(reply, mapf, dir, workerID); err != nil {
 				// Do not report: the coordinator gives the task to another
 				// worker after its timeout.
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
+			log.Printf("map task %d finished", reply.TaskID)
 			reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt)
 
 		case ReduceTask:
 			fetch := func(x, y int) ([]byte, error) { return fetchOrLocal(reply.MapAddrs, x, y, dir, verbose) }
-			if err := doReduce(reply, reducef, dir, fetch); err != nil {
+			if err := doReduce(reply, reducef, dir, fetch, workerID); err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				var fe *fetchError
 				if errors.As(err, &fe) {
@@ -117,6 +118,7 @@ func Worker(mapf func(string, string) []KeyValue,
 				}
 				continue
 			}
+			log.Printf("reduce task %d finished", reply.TaskID)
 			reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt)
 
 		case WaitTask:
@@ -158,11 +160,66 @@ func removeAll(files []*os.File) {
 	}
 }
 
-// runs reply.TaskID: it calls mapf on the input sent by the coordinator
-// (reply.Content), and
+// func readMapInput(workerID string, fileName string, taskID int, attempt int) (string, error) {
+// 	file, err := os.Open(fileName)
+// 	if err != nil {
+// 		return "", fmt.Errorf("failed to open file %s: %v", fileName, err)
+// 	}
+// 	defer file.Close()
+
+// 	info, err := file.Stat()
+// 	if err != nil {
+// 		return "", fmt.Errorf("failed to get file info for %s: %v", fileName, err)
+// 	}
+// 	totalSize := info.Size()
+
+// 	if totalSize == 0 {
+// 		return "", nil // Return empty string for empty files
+// 	}
+
+// 	buf := make([]byte, totalSize)
+// 	chunkSize := float64(totalSize) / 10 // Read in 10 chunks for progress reporting
+// 	nrReads := 0
+// 	readBytes := 0
+// 	for {
+// 		upperBound := int(float64(nrReads+1) * chunkSize)
+// 		if upperBound > len(buf) {
+// 			upperBound = len(buf)
+// 		}
+// 		n, err := file.Read(buf[readBytes:upperBound])
+// 		if err == io.EOF {
+// 			break
+// 		}
+// 		if err != nil {
+// 			return "", fmt.Errorf("failed to read file %s: %v", fileName, err)
+// 		}
+// 		nrReads += 1
+// 		readBytes += n
+
+// 		log.Printf("Worker %s read %d bytes from %s (total size: %d bytes, progress: %.2f%%)", workerID, n, fileName, totalSize, float64(readBytes)/float64(totalSize)*100)
+
+// 		if readBytes >= int(totalSize) {
+// 			break
+// 		}
+
+// 		args := ReportProgressArgs{
+// 			WorkerID: workerID,
+// 			Type:     MapTask,
+// 			TaskID:   taskID,
+// 			Attempt:  attempt,
+// 			Progress: float64(readBytes) / float64(totalSize),
+// 		}
+// 		reply := ReportProgressReply{}
+// 		call("Coordinator.ReportProgress", &args, &reply)
+
+// 	}
+// 	return string(buf), nil
+// }
+
+// runs reply.TaskID: it reads the input file, calls mapf, and
 // splits the resulting pairs into reply.NReduce intermediate files dir/mr-X-Y,
 // where X is the map task number and Y the reduce task number.
-func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir string) error {
+func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir string, workerID string) error {
 	// Pass the file name exactly as received: the indexer app uses it as the
 	// document name in its output. The file itself may not exist on this machine.
 	kva := mapf(reply.FileName, string(reply.Content))
@@ -184,11 +241,24 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 
 	}
 
-	for _, kv := range kva {
+	for i, kv := range kva {
 		y := ihash(kv.Key) % reply.NReduce
 		if err := encoders[y].Encode(&kv); err != nil {
 			removeAll(tmpFiles)
 			return err
+		}
+
+		if i%(len(kva)/10+1) == 0 { // Report progress every 10% of the map tasks
+			args := ReportProgressArgs{
+				WorkerID: workerID,
+				Type:     MapTask,
+				TaskID:   reply.TaskID,
+				Attempt:  reply.Attempt,
+				Progress: float64(i+1) / float64(len(kva)), // Reading intermediate files is 1/3 of the reduce task
+			}
+			progressReply := ReportProgressReply{}
+			// log.Printf("Worker %s reporting progress for map task %d: %.2f. i: %d. len/10: %d", workerID, reply.TaskID, args.Progress, i, len(kva)/10+1)
+			call("Coordinator.ReportTaskProgress", &args, &progressReply)
 		}
 	}
 
@@ -216,7 +286,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 // fetch(x, y) returns the bytes of mr-x-y: the worker fetches them over RPC,
 // tests read local files.
 func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir string,
-	fetch func(x, y int) ([]byte, error)) error {
+	fetch func(x, y int) ([]byte, error), workerID string) error {
 	// Read every intermediate key/value pair for this bucket
 	var kva []KeyValue
 	for x := 0; x < reply.NMap; x++ {
@@ -231,11 +301,33 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 		}
 
 		kva = append(kva, f...)
+
+		if x%(reply.NMap/10+1) == 0 { // Report progress every 10% of the map tasks
+			args := ReportProgressArgs{
+				WorkerID: workerID,
+				Type:     ReduceTask,
+				TaskID:   reply.TaskID,
+				Attempt:  reply.Attempt,
+				Progress: (float64(x+1) / float64(reply.NMap)) * (1.0 / 3.0), // Reading intermediate files is 1/3 of the reduce task
+			}
+			reply := ReportProgressReply{}
+			call("Coordinator.ReportTaskProgress", &args, &reply)
+		}
 	}
 
 	//then sort
 
 	sort.Sort(ByKey(kva))
+
+	progressArgs := ReportProgressArgs{
+		WorkerID: workerID,
+		Type:     ReduceTask,
+		TaskID:   reply.TaskID,
+		Attempt:  reply.Attempt,
+		Progress: 2.0 / 3.0, // Sorting is 1/3 of the reduce task
+	}
+	progressReply := ReportProgressReply{}
+	call("Coordinator.ReportTaskProgress", &progressArgs, &progressReply)
 
 	tmp, err := os.CreateTemp(dir, "mr-tmp-*")
 	if err != nil {
@@ -269,6 +361,16 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 		}
 
 		i = j
+
+		progressArgs := ReportProgressArgs{
+			WorkerID: workerID,
+			Type:     ReduceTask,
+			TaskID:   reply.TaskID,
+			Attempt:  reply.Attempt,
+			Progress: 2.0/3.0 + (float64(i)/float64(len(kva)))*(1.0/3.0), // Reducing is 1/3 of the reduce task
+		}
+		progressReply := ReportProgressReply{}
+		call("Coordinator.ReportTaskProgress", &progressArgs, &progressReply)
 	}
 
 	if err := tmp.Close(); err != nil {

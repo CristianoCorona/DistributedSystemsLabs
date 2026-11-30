@@ -109,6 +109,17 @@ type FetchIntermediateReply struct {
 	Data []byte
 }
 
+// ReportProgressArgs is used to report the progress of a task.
+type ReportProgressArgs struct {
+	WorkerID string
+	Type     TaskType
+	TaskID   int
+	Attempt  int
+	Progress float64 // 0.0 to 1.0
+}
+
+type ReportProgressReply struct{}
+
 // Cook up a unique-ish UNIX-domain socket name
 // in /var/tmp, for the coordinator.
 // Can't use the current directory since
