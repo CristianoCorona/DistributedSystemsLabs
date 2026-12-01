@@ -5,3 +5,4 @@ written in Go and lives in its own folder. The folder's README explains how to b
 test the lab, and the design decisions behind it.
 
 - [Lab 01: Concurrent HTTP server](lab01/README.md)
+- [Lab 02: MapReduce](lab02/README.md)
