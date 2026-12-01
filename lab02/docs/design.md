@@ -196,9 +196,9 @@ default on). It exists to compare with the 10 s timeout alone.
 ## Coordinator failure (2.2)
 
 An unreachable coordinator may be restarting, so it no longer means "the
-job is done". Part 2.2 has two steps: this one makes workers and the exit
-survive an outage; saving and restoring the coordinator's state comes in
-step (b). Until then, a restarted coordinator starts the job over.
+job is done". Workers and the exit survive an outage (below), and the
+coordinator saves its state, so that a coordinator restarted with the same
+command continues the job instead of starting it over.
 
 **One retrying call.** Every RPC the worker needs goes through
 `callRetry`: `RequestTask`, `ReportTask` and `ReportFetchFailure`.
@@ -234,6 +234,88 @@ they all get `ExitTask` before the coordinator exits. A worker still busy
 with a task that is no longer needed (for example the losing attempt of a
 speculative pair) finds no coordinator when it reports. It then retries
 for 30 s and gives up.
+
+### Saved state
+
+**The rule: no attempt number and no state change reaches a worker before
+it is on disk.** The state is in `mr-coordinator-state.json`, in the
+coordinator's directory. Every handler that changes it calls `persist()`
+before it replies:
+- `RequestTask`, when it hands out a map or reduce task: a first
+  assignment, a reassignment after a timeout, or a speculative backup. Each
+  moves the attempt counter.
+- `ReportTask`, when it completes a task (the first report). Duplicates
+  change nothing and write nothing. For a reduce, `mr-out-Y` is stored
+  first, then the state, then the reply.
+- `ReportFetchFailure`, when it frees, drops or promotes an attempt of a
+  reduce task, or resets maps.
+
+Progress reports, `WaitTask` and `ExitTask` replies write nothing. A crash
+between a write and its reply loses only the reply, and the worker retries
+it.
+
+| Saved | Not saved |
+|---|---|
+| `Version` (1), the input file names in order, `NReduce` | the input contents (`loadInputs` reads them again) |
+| per task: `State` (0 idle, 1 in progress, 2 done: the `taskState` order), the attempt counter | the done counters (recomputed from the states) |
+| in progress: the current attempt's worker and attempt number (`Run`) | start and last-report times, progress, backups |
+| done map: `Addr` | the duration statistics, the workers table and `resets` |
+
+There is no incarnation counter: every attempt number is saved before it
+reaches a worker, so attempt numbers stay unique across restarts and
+already tell an old assignment from a new one.
+
+`persist()` writes a temporary file in the same directory, fsyncs it,
+renames it over the state file, and fsyncs the directory. **It runs under
+`c.mu`, an exception to the "no disk I/O under the lock" rule**: the file is
+a few KB, written a few dozen times per job, and the lock keeps the order of
+the writes equal to the order of the changes. On any error the coordinator
+stops (`log.Fatalf`): going on would let a reply get ahead of the disk, and
+a crashed coordinator is exactly what a restart recovers from.
+`newCoordinator` leaves persistence off (empty path), so the unit tests
+touch no disk unless they ask to; `MakeCoordinator` turns it on.
+
+### Restart
+
+`MakeCoordinator` loads the file after `loadInputs`, if it exists and
+belongs to this job: same version, same input names, same `NReduce`.
+- Done tasks stay done, with their `Addr`. A saved address may point to a
+  worker that died during the outage; the fetch-failure path handles it,
+  as before.
+- A task in progress gets back its worker and attempt, started and last
+  heard at the restart. If its worker is dead, the task is reissued after
+  the 10 s timeout; if it is alive, its progress reports keep it.
+- Idle tasks stay idle, and later attempts continue from the saved counter.
+- It logs `coordinator: continuing the job from mr-coordinator-state.json:
+  3/8 maps, 0/10 reduces done`.
+
+A file that does not match or cannot be parsed is logged and ignored: the
+job starts fresh, and the first write replaces it. Leftover temporary files
+are removed. A restored run never feeds the speculation statistics, because
+its start is the restart, not the real start. Neither does a report whose
+attempt has no run.
+
+**The file is removed when the job is over**, when `Done()` returns true,
+after the exit grace, not when the last task completes. A crash during the
+grace then restarts into "all done" instead of starting over. It is removed
+at all because a later job in the same directory, with the same inputs,
+would otherwise load a finished state and end at once without running
+anything. After that nothing writes it again.
+
+To restart a coordinator, run the same command again. To start a job over
+on purpose, remove `mr-coordinator-state.json` first.
+
+### Known limits
+
+- **Host crashes.** The writes are fsynced (the file and the directory),
+  but the job's other files are not: the workers' `mr-X-Y` and the
+  coordinator's `mr-out-Y` are written with a rename only. After a power
+  loss they may be missing even though the state says done.
+- **Network partitions.** Calls to the coordinator dial without a timeout
+  (`rpc.DialHTTP`); only fetches between workers have one (1 s). Across a
+  partition, a call can block for the OS TCP timeout instead of the 30 s
+  wait, and a coordinator that is alive but unreachable is treated like a
+  dead one. Neither case is required by the assignment.
 
 ## Transport
 

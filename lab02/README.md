@@ -64,6 +64,21 @@ on the coordinator's machine only (`cat mr-out-* | sort`). Workers keep a
 copy in their `MR_DATA_DIR`. Set `MR_VERBOSE=1` for the coordinator to log
 assignments, fetch failures and map resets.
 
+## Restarting the coordinator (2.2)
+
+The coordinator saves its state in `mr-coordinator-state.json`, in its
+directory. If it dies, **restart it with the same command, from the same
+directory**: it continues the job from the saved state (it logs `continuing
+the job ...`), while the workers keep retrying for up to 30 s. The state file
+is `./mr-coordinator-state.json`, so a coordinator started from another
+directory does not find it and starts the job over. When the job is over, the file is
+removed. To start a job over on purpose, remove `mr-coordinator-state.json`
+before starting the coordinator.
+
+```bash
+(cd src/main && bash test-mr-restart.sh)   # kills and restarts the coordinator in three jobs
+```
+
 ## Demonstrating speculation (2.3)
 
 Run wc with three workers, one of them slowed down by `MR_SLOW`: in every
