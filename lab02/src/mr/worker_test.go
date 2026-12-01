@@ -11,10 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/rpc"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -101,6 +105,9 @@ func withContent(t *testing.T, reply RequestTaskReply) RequestTaskReply {
 	return reply
 }
 
+// noProgress is a progress setter for tests that do not check progress.
+func noProgress(float64) {}
+
 // localFetch returns a fetch function for doReduce that reads mr-x-y from
 // dir, standing in for the RPC to the worker that holds the file.
 func localFetch(dir string) func(x, y int) ([]byte, error) {
@@ -121,7 +128,7 @@ func TestDoMapPartitionsByKey(t *testing.T) {
 
 	const nReduce = 5
 	reply := RequestTaskReply{Type: MapTask, TaskID: 4, FileName: input, NReduce: nReduce}
-	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 
@@ -155,7 +162,7 @@ func TestDoMapCreatesEmptyFiles(t *testing.T) {
 
 	const nReduce = 4
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: nReduce}
-	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 	for y := 0; y < nReduce; y++ {
@@ -175,7 +182,7 @@ func TestDoMapReplacesEarlierAttempt(t *testing.T) {
 	}
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}
 	for attempt := 1; attempt <= 2; attempt++ {
-		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 			t.Fatalf("attempt %d: %v", attempt, err)
 		}
 	}
@@ -201,7 +208,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		reply := RequestTaskReply{Type: MapTask, TaskID: x, FileName: path, NReduce: nReduce}
-		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 			t.Fatalf("doMap %d: %v", x, err)
 		}
 	}
@@ -210,7 +217,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 	got := map[string]string{}
 	for y := 0; y < nReduce; y++ {
 		reply := RequestTaskReply{Type: ReduceTask, TaskID: y, NMap: len(inputs)}
-		if err := doReduce(reply, countReduce, dir, localFetch(dir)); err != nil {
+		if err := doReduce(reply, countReduce, dir, localFetch(dir), noProgress); err != nil {
 			t.Fatalf("doReduce %d: %v", y, err)
 		}
 		out := readOrEmpty(t, filepath.Join(dir, "mr-out-"+strconv.Itoa(y)))
@@ -249,10 +256,10 @@ func TestDoReduceMissingIntermediate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only map task 0 runs, but the reduce task expects two map tasks.
-	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir, noProgress); err != nil {
 		t.Fatal(err)
 	}
-	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir, localFetch(dir))
+	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir, localFetch(dir), noProgress)
 	if err == nil {
 		t.Fatal("doReduce with a missing mr-1-0: want an error, got nil")
 	}
@@ -270,7 +277,7 @@ func TestDoReduceFailureKeepsOldOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No intermediate files at all: the reduce task must fail.
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir), noProgress); err == nil {
 		t.Fatal("want an error, got nil")
 	}
 	if got := readOrEmpty(t, filepath.Join(dir, "mr-out-0")); got != "good output\n" {
@@ -319,7 +326,7 @@ func TestDoMapFailureKeepsOldOutput(t *testing.T) {
 	blockName(t, dir, intermediateName(0, 1))
 
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 2}
-	if err := doMap(withContent(t, reply), wordMap, dir); err == nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err == nil {
 		t.Fatal("doMap with a blocked output name: want an error, got nil")
 	}
 	// mr-0-0 may hold the old attempt or a complete new one, never a
@@ -341,11 +348,11 @@ func TestDoReduceFailureRemovesTempFile(t *testing.T) {
 	if err := os.WriteFile(input, []byte("a b"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir, noProgress); err != nil {
 		t.Fatal(err)
 	}
 	blockName(t, dir, "mr-out-0")
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir), noProgress); err == nil {
 		t.Fatal("doReduce with a blocked output name: want an error, got nil")
 	}
 	noTempFiles(t, dir)
@@ -477,5 +484,236 @@ func TestCheckAdvertised(t *testing.T) {
 		if (err != nil) != tc.wantErr {
 			t.Errorf("checkAdvertised(%s %s, %s) = %v, want error: %v", tc.network, tc.coord, tc.advertised, err, tc.wantErr)
 		}
+	}
+}
+
+// TestProgressReporterIsPeriodic: the reporter sends the latest progress
+// every progressInterval while the task runs, and nothing after stop.
+func TestProgressReporterIsPeriodic(t *testing.T) {
+	defer func(old time.Duration) { progressInterval = old }(progressInterval)
+	progressInterval = 10 * time.Millisecond
+
+	var mu sync.Mutex // protects sent, written by the reporter's goroutine
+	var sent []float64
+	send := func(args ReportProgressArgs) {
+		mu.Lock()
+		sent = append(sent, args.Progress)
+		mu.Unlock()
+	}
+
+	p := startProgressReporter(ReportProgressArgs{WorkerID: "w", Type: MapTask}, send)
+	p.set(0.3)
+	time.Sleep(100 * time.Millisecond) // about 10 intervals
+	p.stop()
+
+	mu.Lock()
+	n, last := len(sent), 0.0
+	if n > 0 {
+		last = sent[n-1]
+	}
+	mu.Unlock()
+	if n < 3 {
+		t.Fatalf("%d reports in about 10 intervals, want several", n)
+	}
+	if last != 0.3 {
+		t.Errorf("last report sent progress %v, want the latest value 0.3", last)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != n {
+		t.Errorf("%d reports sent after stop", len(sent)-n)
+	}
+}
+
+// TestTaskProgressStages: doMap reports 0.5 when mapf returns and ends at 1;
+// doReduce goes through its three thirds and ends at 1; both never go back.
+func TestTaskProgressStages(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(input, []byte("a b c a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, got []float64, first float64) {
+		t.Helper()
+		if len(got) == 0 || got[0] != first || got[len(got)-1] != 1 {
+			t.Fatalf("%s progress %v: want it to start at %v and end at 1", name, got, first)
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i] < got[i-1] {
+				t.Fatalf("%s progress went back: %v", name, got)
+			}
+		}
+	}
+
+	var mapProgress []float64
+	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}
+	if err := doMap(withContent(t, reply), wordMap, dir, func(v float64) { mapProgress = append(mapProgress, v) }); err != nil {
+		t.Fatal(err)
+	}
+	check("map", mapProgress, 0.5)
+
+	var reduceProgress []float64
+	rreply := RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}
+	if err := doReduce(rreply, countReduce, dir, localFetch(dir), func(v float64) { reduceProgress = append(reduceProgress, v) }); err != nil {
+		t.Fatal(err)
+	}
+	check("reduce", reduceProgress, 1.0/3)
+}
+
+// TestSlowdown: MR_SLOW is parsed as a duration; unset or invalid means no
+// slowdown.
+func TestSlowdown(t *testing.T) {
+	for v, want := range map[string]time.Duration{"": 0, "20s": 20 * time.Second, "250ms": 250 * time.Millisecond, "soon": 0, "-1s": 0} {
+		t.Setenv("MR_SLOW", v)
+		if got := slowdown(); got != want {
+			t.Errorf("MR_SLOW=%q: got %v, want %v", v, got, want)
+		}
+	}
+}
+
+// TestSlowAt: the wrapped setter passes every value on, and sleeps once, the
+// first time the progress reaches the given stage.
+func TestSlowAt(t *testing.T) {
+	var got []float64
+	set := slowAt(func(v float64) { got = append(got, v) }, 0.5, 50*time.Millisecond)
+
+	start := time.Now()
+	set(0.2)
+	if time.Since(start) >= 50*time.Millisecond {
+		t.Fatal("slept before the stage was reached")
+	}
+	set(0.5)
+	set(0.7)
+	if d := time.Since(start); d < 50*time.Millisecond || d >= 100*time.Millisecond {
+		t.Errorf("took %v, want one sleep of 50 ms", d)
+	}
+	if len(got) != 3 || got[0] != 0.2 || got[1] != 0.5 || got[2] != 0.7 {
+		t.Errorf("values passed on: %v, want [0.2 0.5 0.7]", got)
+	}
+}
+
+// fakeCoordinator serves Coordinator.RequestTask for the callRetry tests.
+type fakeCoordinator struct {
+	calls  int32 // number of RequestTask calls; atomic
+	refuse bool  // return an error from the handler
+	answer bool  // fill the reply with a map task; otherwise leave it empty
+}
+
+func (f *fakeCoordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply) error {
+	atomic.AddInt32(&f.calls, 1)
+	if f.refuse {
+		return errors.New("refused by the handler")
+	}
+	if f.answer {
+		reply.Type, reply.TaskID = MapTask, 4
+	}
+	return nil
+}
+
+// serveFake serves f over HTTP RPC on l, as the real coordinator does, until
+// l is closed.
+func serveFake(t *testing.T, l net.Listener, f *fakeCoordinator) {
+	t.Helper()
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("Coordinator", f); err != nil {
+		t.Fatal(err)
+	}
+	go http.Serve(l, srv) // rpc.Server answers the CONNECT that DialHTTP sends
+}
+
+// useCoordinatorAt points the worker's calls at addr (TCP) for this test.
+func useCoordinatorAt(t *testing.T, addr string) {
+	t.Setenv("MR_COORDINATOR", addr)
+}
+
+// TestCallRetryWaitsForCoordinator: a coordinator that appears a few hundred
+// milliseconds after the first try (as after a restart) is reached.
+func TestCallRetryWaitsForCoordinator(t *testing.T) {
+	addr := closedAddr(t)
+	useCoordinatorAt(t, addr)
+	f := &fakeCoordinator{answer: true}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Errorf("listen on %s: %v", addr, err)
+			return
+		}
+		t.Cleanup(func() { l.Close() })
+		serveFake(t, l, f)
+	}()
+
+	start := time.Now()
+	reply := RequestTaskReply{}
+	if err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &reply); err != nil {
+		t.Fatalf("callRetry: %v", err)
+	}
+	if d := time.Since(start); d < 300*time.Millisecond {
+		t.Errorf("returned after %v, before the coordinator existed", d)
+	}
+	if reply.Type != MapTask || reply.TaskID != 4 {
+		t.Errorf("reply %+v, want the fake's map task 4", reply)
+	}
+}
+
+// TestCallRetryGivesUp: a coordinator that never comes back makes callRetry
+// return errUnreachable after coordinatorWait.
+func TestCallRetryGivesUp(t *testing.T) {
+	defer func(old time.Duration) { coordinatorWait = old }(coordinatorWait)
+	coordinatorWait = 300 * time.Millisecond
+	useCoordinatorAt(t, closedAddr(t))
+
+	start := time.Now()
+	err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &RequestTaskReply{})
+	if !errors.Is(err, errUnreachable) {
+		t.Fatalf("got %v, want errUnreachable", err)
+	}
+	if d := time.Since(start); d < coordinatorWait || d > coordinatorWait+2*retryInterval {
+		t.Errorf("gave up after %v, want about %v", d, coordinatorWait)
+	}
+}
+
+// TestCallRetryHandlerError: an error returned by the handler is returned at
+// once, without retrying: the coordinator is there and answered.
+func TestCallRetryHandlerError(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	f := &fakeCoordinator{refuse: true}
+	serveFake(t, l, f)
+	useCoordinatorAt(t, l.Addr().String())
+
+	err = callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &RequestTaskReply{})
+	var serverErr rpc.ServerError
+	if !errors.As(err, &serverErr) || errors.Is(err, errUnreachable) {
+		t.Fatalf("got %v, want the handler's error", err)
+	}
+	if n := atomic.LoadInt32(&f.calls); n != 1 {
+		t.Errorf("the handler was called %d times, want 1 (no retry)", n)
+	}
+}
+
+// TestCallRetryZeroesReply: the reply is zeroed before the call, so fields
+// the handler leaves unset do not keep stale values (net/rpc does not clear
+// them).
+func TestCallRetryZeroesReply(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	serveFake(t, l, &fakeCoordinator{}) // answers with an empty reply: WaitTask
+	useCoordinatorAt(t, l.Addr().String())
+
+	reply := RequestTaskReply{Type: ReduceTask, TaskID: 7, MapAddrs: []string{"stale:1"}}
+	if err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply.Type != WaitTask || reply.TaskID != 0 || reply.MapAddrs != nil {
+		t.Errorf("reply %+v, want the zero reply (WaitTask)", reply)
 	}
 }

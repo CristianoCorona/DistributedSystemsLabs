@@ -3,6 +3,7 @@ package mr
 import (
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/rpc"
@@ -15,6 +16,21 @@ import (
 // taskTimeout: how long the coordinator waits for a task to be reported done
 // before it assumes the worker has died and gives the task to another worker.
 const taskTimeout = 10 * time.Second
+
+// minSpeculateAfter: a task is never copied before it has run this long, even
+// if the tasks completed so far were much shorter (2.3). Early in a job the
+// first tasks to finish are the short ones: in the job count test maps take
+// 2 to 5 s, so after the first ~2 s maps, twice their mean is ~4 s and a
+// normal 4.5 s map would be copied. 7 s clears that spread with a 2 s margin
+// (RPC and -race overhead included) and stays under the 10 s timeout.
+const minSpeculateAfter = 7 * time.Second
+
+// exitGrace: Done() returns true only after the job has been done for this
+// long (2.2). main/mrcoordinator.go exits about 1 s after Done() returns true,
+// and a worker that cannot reach the coordinator no longer assumes the job is
+// done: it retries for coordinatorWait. The grace lets idle workers, which
+// ask for work every 500 ms, receive ExitTask first.
+const exitGrace = 2 * time.Second
 
 // life cycle of one map or reduce task.
 type taskState int
@@ -29,7 +45,8 @@ const (
 // in the coordinator, so its fields are lowercase.
 type task struct {
 	state    taskState
-	current  run    // the attempt handed out last
+	current  run    // the attempt handed out last, other than a backup
+	backup   *run   // a speculative copy of current, running at the same time, or nil (2.3)
 	filename string // input file; only used for map tasks
 	attempt  int    // how many times a task has been handed out
 	addr     string // map only: where the done output can be fetched, set by the map report
@@ -39,14 +56,26 @@ type task struct {
 // run describes one attempt of a task. It is a struct of its own so that 2.3
 // can keep several attempts of the same task (speculative copies).
 type run struct {
-	worker    string    // WorkerID of the worker running this attempt
-	startTime time.Time // when the attempt was handed out
+	worker         string    // WorkerID of the worker running this attempt
+	attempt        int       // this attempt's number: task.attempt when it was handed out
+	startTime      time.Time // when the attempt was handed out
+	lastReportTime time.Time // when the worker last reported progress
+	progress       float64   // 0.0 to 1.0, as reported by the worker
+	restored       bool      // reloaded after a restart (2.2): startTime is the restart, not the real start
 }
 
 // workerInfo is what the coordinator knows about one worker, by WorkerID.
 type workerInfo struct {
 	addr   string // file server address, as last sent in RequestTask
-	resets int    // how many times its done maps were reset (always 0 for now)
+	resets int    // how many times its done maps were reset (ReportFetchFailure)
+}
+
+// durations summarises how long the completed tasks of one type took, from
+// assignment to report: what "normal" means for the speculation rule (2.3).
+type durations struct {
+	count int
+	sum   time.Duration
+	max   time.Duration
 }
 
 type Coordinator struct {
@@ -61,6 +90,15 @@ type Coordinator struct {
 	workers map[string]workerInfo // every worker that asked for work, by WorkerID
 	verbose bool                  // MR_VERBOSE=1: log assignments, fetch failures and map resets
 	outDir  string                // where reduce reports' mr-out-Y files are written
+
+	speculate       bool      // speculative copies on (2.3); MR_SPECULATE=0 turns them off
+	speculativeCap  int       // how many backups may run at the same time, over both phases
+	mapDurations    durations // completed map tasks, for the speculation rule
+	reduceDurations durations // completed reduce tasks, for the speculation rule
+
+	doneSince time.Time // when Done() first saw the job done; zero until then (2.2)
+	statePath string    // the state file (2.2); "" turns persistence off (unit tests)
+	finished  bool      // Done() returned true: the state file is removed and not written again
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -90,7 +128,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Type = ExitTask
 
 	case c.mapsDone < len(c.mapTasks): // map phase: some map task is not done yet
-		id, late := c.pickTask(c.mapTasks, now, args.WorkerID)
+		id, why := c.pickTask(c.mapTasks, &c.mapDurations, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all maps taken, some still running
 			return nil
@@ -100,10 +138,11 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.FileName = c.mapTasks[id].filename
 		reply.Content = c.mapTasks[id].content // already in memory: no disk I/O under c.mu
 		reply.Attempt = c.mapTasks[id].attempt
-		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, late)
+		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, why)
+		c.persist() // the attempt counter moved: on disk before the worker sees it
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
-		id, late := c.pickTask(c.reduceTasks, now, args.WorkerID)
+		id, why := c.pickTask(c.reduceTasks, &c.reduceDurations, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all reduces taken, some still running
 			return nil
@@ -116,7 +155,8 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		for x := range c.mapTasks {
 			reply.MapAddrs[x] = c.mapTasks[x].addr
 		}
-		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, late)
+		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, why)
+		c.persist() // the attempt counter moved: on disk before the worker sees it
 
 	default: // every task is done (already caught by jobDone)
 		reply.Type = ExitTask
@@ -126,31 +166,161 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 
 // pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none.
 // Also counts attempt, and records worker as the one running the new attempt.
-// late is true when the task is taken back from an attempt that timed out.
-func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id int, late bool) {
+// If there is neither, it may hand out a speculative copy (a backup) of a slow
+// task instead, as decided by speculative. stats holds the completed
+// durations of this type of task.
+// why says how the task was picked, for the log: "" for an idle task,
+// "reassigned after timeout", or "speculative copy".
+func (c *Coordinator) pickTask(tasks []task, stats *durations, now time.Time, worker string) (id int, why string) {
 
+	// First try to find an idle task
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
-		if t.state == idle ||
-			(t.state == inProgress && now.Sub(t.current.startTime) > taskTimeout) {
-			late = t.state == inProgress // checked before the state is overwritten
+		if t.state == idle {
 			t.state = inProgress
-			t.current = run{worker: worker, startTime: now} // replaces the late attempt, if any
 			t.attempt++
-			return i, late
+			t.current = run{worker: worker, attempt: t.attempt, startTime: now, lastReportTime: now}
+			t.backup = nil
+			return i, ""
 		}
 	}
-	return -1, false
+
+	// Then try to find a task that is in progress but has timed out: neither
+	// its attempt nor its backup has reported for taskTimeout.
+	for i := range tasks {
+		t := &tasks[i] // pointer, so the changes below modify the slice element
+		if t.state == inProgress && now.Sub(t.lastHeard()) > taskTimeout {
+			t.attempt++
+			t.current = run{worker: worker, attempt: t.attempt, startTime: now, lastReportTime: now} // replaces the late attempt
+			t.backup = nil                                                                           // silent too: dropped
+			return i, "reassigned after timeout"
+		}
+	}
+
+	if i := c.speculative(tasks, stats, now, worker); i >= 0 {
+		t := &tasks[i]
+		t.attempt++
+		t.backup = &run{worker: worker, attempt: t.attempt, startTime: now, lastReportTime: now} // current is left untouched
+		return i, "speculative copy"
+	}
+	return -1, ""
+}
+
+// speculative returns the task of tasks that should get a backup on worker,
+// or -1. Normal variance must never trigger a copy (with no slow or failed
+// worker, every task runs once), so a task is a candidate only if it has run
+// longer than minSpeculateAfter, than twice the mean duration and than the
+// longest duration of the completed tasks of its type; it must also have no
+// backup yet and run on another worker. Among the candidates it picks the one
+// with the longest estimated time left (LATE). At most speculativeCap backups
+// run at once, counted from the tasks themselves, so no counter can drift.
+//
+// The durations come from the winning attempt only (finish). A straggler that
+// was copied and lost never raises the threshold. One that won (it was never
+// copied, or it finished before its copy) does, and later stragglers as slow
+// as it are then not copied. Accepted: the rule never copies a normal task.
+func (c *Coordinator) speculative(tasks []task, stats *durations, now time.Time, worker string) int {
+	if !c.speculate || stats.count == 0 || c.backupsRunning() >= c.speculativeCap {
+		return -1 // off, nothing to compare with yet, or enough copies running
+	}
+	threshold := minSpeculateAfter
+	// time.Duration(stats.count) is only the type conversion Go requires to
+	// divide a Duration (an int64 of nanoseconds): the count is a plain scalar.
+	if twiceMean := 2 * stats.sum / time.Duration(stats.count); twiceMean > threshold {
+		threshold = twiceMean
+	}
+	if stats.max > threshold {
+		threshold = stats.max
+	}
+
+	taskToSpeculate, maxTimeLeft := -1, -1.0
+	for i := range tasks {
+		t := &tasks[i]
+		elapsed := now.Sub(t.current.startTime)
+		// Not a candidate if: it is not in progress; it already has a backup;
+		// it runs on the asking worker (a copy there would gain nothing); or
+		// it has not run longer than the threshold.
+		if t.state != inProgress || t.backup != nil || t.current.worker == worker || elapsed <= threshold {
+			continue
+		}
+		if left := timeLeft(t.current.progress, elapsed); left > maxTimeLeft {
+			taskToSpeculate, maxTimeLeft = i, left
+		}
+	}
+	return taskToSpeculate
+}
+
+// timeLeft is LATE's estimate of an attempt's remaining time, in seconds:
+// (1 - progress) / (progress / elapsed). No progress yet counts as the
+// longest possible.
+func timeLeft(progress float64, elapsed time.Duration) float64 {
+	if progress <= 0 {
+		return math.Inf(1)
+	}
+	return (1 - progress) / (progress / elapsed.Seconds())
+}
+
+// backupsRunning counts the tasks, of both phases, that have a backup.
+func (c *Coordinator) backupsRunning() int {
+	n := 0
+	for _, tasks := range [][]task{c.mapTasks, c.reduceTasks} {
+		for i := range tasks {
+			if tasks[i].backup != nil {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// lastHeard returns when the task's attempts last reported: the newer of the
+// current attempt's and the backup's last report.
+func (t *task) lastHeard() time.Time {
+	if t.backup != nil && t.backup.lastReportTime.After(t.current.lastReportTime) {
+		return t.backup.lastReportTime
+	}
+	return t.current.lastReportTime
+}
+
+// runOf returns the attempt of t numbered attempt: the current one or the
+// backup, or nil for an attempt that was replaced (a stale one).
+func (t *task) runOf(attempt int) *run {
+	if attempt < 1 {
+		return nil // attempts start at 1: 0 is a task never handed out
+	}
+	if t.backup != nil && t.backup.attempt == attempt {
+		return t.backup
+	}
+	if t.current.attempt == attempt {
+		return &t.current
+	}
+	return nil
+}
+
+// finish is called when task t is reported done by attempt attempt (the
+// first report wins). It adds that attempt's duration to stats and drops the
+// backup. A report from a replaced attempt is not timed: its start is no
+// longer known; nor is a run restored after a restart (2.2), whose start is
+// the restart.
+func finish(t *task, stats *durations, attempt int, now time.Time) {
+	if r := t.runOf(attempt); r != nil && !r.restored { // a restored run's start is the restart
+		d := now.Sub(r.startTime)
+		stats.count++
+		stats.sum += d
+		if d > stats.max {
+			stats.max = d
+		}
+	}
+	t.backup = nil
 }
 
 // logAssign logs one task assignment when MR_VERBOSE=1.
-func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, late bool) {
+func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, why string) {
 	if !c.verbose {
 		return
 	}
-	why := ""
-	if late {
-		why = " (reassigned after timeout)"
+	if why != "" {
+		why = " (" + why + ")"
 	}
 	log.Printf("coordinator: %v %d attempt %d -> worker %s%s", typ, id, attempt, worker, why)
 }
@@ -180,6 +350,8 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 			c.mapTasks[args.TaskID].state = done
 			c.mapTasks[args.TaskID].addr = args.Addr // the reporter has the files
 			c.mapsDone++
+			finish(&c.mapTasks[args.TaskID], &c.mapDurations, args.Attempt, c.now())
+			c.persist() // the first report only: duplicates change nothing
 		}
 	}
 	return nil
@@ -212,6 +384,8 @@ func (c *Coordinator) reportReduce(args *ReportTaskArgs) error {
 	if c.reduceTasks[args.TaskID].state != done { // first report wins, as for maps
 		c.reduceTasks[args.TaskID].state = done
 		c.reducesDone++
+		finish(&c.reduceTasks[args.TaskID], &c.reduceDurations, args.Attempt, c.now())
+		c.persist() // after mr-out-Y is stored, before the reply
 	}
 	return nil
 }
@@ -261,10 +435,23 @@ func (c *Coordinator) ReportFetchFailure(args *ReportFetchFailureArgs, reply *Re
 	c.logf("coordinator: worker %s could not fetch map %d from %s (reduce %d attempt %d)",
 		args.WorkerID, args.MapID, args.Addr, args.ReduceID, args.Attempt)
 	r := &c.reduceTasks[args.ReduceID]
-	if r.state == done || r.attempt != args.Attempt {
+	if r.state == done || r.runOf(args.Attempt) == nil {
 		return nil // stale: that attempt was already replaced, or the task finished
 	}
-	r.state = idle // the reducer dropped it; it can be handed out right away
+	// From here the report changes the state (the reduce task, and maybe the
+	// maps): it is saved before the reply, whichever way the handler returns.
+	defer c.persist()
+	// The reducer dropped its attempt. If the task has a second attempt
+	// running (a backup, 2.3), that one goes on; otherwise the task can be
+	// handed out right away.
+	switch {
+	case r.backup == nil:
+		r.state = idle
+	case r.backup.attempt == args.Attempt:
+		r.backup = nil
+	default:
+		r.current, r.backup = *r.backup, nil // the original failed: the copy becomes the current attempt
+	}
 
 	if args.Addr == "" || args.Addr != c.mapTasks[args.MapID].addr {
 		return nil // stale address: map MapID was already reset or redone elsewhere
@@ -275,6 +462,7 @@ func (c *Coordinator) ReportFetchFailure(args *ReportFetchFailureArgs, reply *Re
 		if m.state == done && m.addr == args.Addr {
 			m.state = idle
 			m.addr = "" // so a later report with the same Addr cannot reset it again
+			m.backup = nil
 			c.mapsDone--
 			n++
 		}
@@ -306,6 +494,40 @@ func (c *Coordinator) logf(format string, args ...interface{}) {
 	}
 }
 
+// ReportTaskProgress is called by a worker every progressInterval while it
+// runs a task (2.3). It records the progress and the time of the report in
+// the task's current attempt; the timeout counts from the last report. Reports
+// for another worker or attempt are stale and ignored, and so are invalid
+// ones: a panic here would kill the coordinator (net/rpc does not recover).
+func (c *Coordinator) ReportTaskProgress(args *ReportProgressArgs, reply *ReportProgressReply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	var tasks []task
+	switch args.Type {
+	case MapTask:
+		tasks = c.mapTasks
+	case ReduceTask:
+		tasks = c.reduceTasks
+	default:
+		return nil // not a task type: ignore
+	}
+	if args.TaskID < 0 || args.TaskID >= len(tasks) {
+		return nil // invalid id: ignore
+	}
+	task := &tasks[args.TaskID]
+
+	r := task.runOf(args.Attempt) // the current attempt or the backup
+	if r == nil || r.worker != args.WorkerID {
+		return nil // stale report: the task was reassigned to another worker or attempt
+	}
+
+	r.progress = args.Progress
+	r.lastReportTime = now
+	return nil
+}
+
 // start a thread that listens for RPCs from worker.go, on the address
 // returned by coordinatorAddr().
 func (c *Coordinator) server() {
@@ -324,10 +546,30 @@ func (c *Coordinator) server() {
 
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
+// It returns true only once the job has been done for exitGrace, measured
+// from the first call that saw it done, so idle workers get ExitTask before
+// the coordinator exits (2.2).
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.jobDone()
+	if !c.jobDone() {
+		c.doneSince = time.Time{}
+		return false
+	}
+	now := c.now()
+	if c.doneSince.IsZero() {
+		c.doneSince = now // the grace starts now
+	}
+	if now.Sub(c.doneSince) < exitGrace {
+		return false
+	}
+	// Remove the state file now, not when the job was first done: a crash
+	// during the grace must restart into "all done", not start over.
+	if !c.finished {
+		c.finished = true
+		c.removeState()
+	}
+	return true
 }
 
 // jobDone reports whether the job is finished; the caller holds c.mu. The
@@ -351,6 +593,9 @@ func newCoordinator(files []string, nReduce int) *Coordinator {
 		workers:     map[string]workerInfo{},
 		verbose:     os.Getenv("MR_VERBOSE") == "1",
 		outDir:      ".", // the job's output goes next to mrcoordinator, where test-mr.sh reads it
+		// Speculation is on unless MR_SPECULATE=0, which compares with the timeout alone.
+		speculate:      os.Getenv("MR_SPECULATE") != "0",
+		speculativeCap: 2,
 	}
 
 	for i, f := range files {
@@ -382,6 +627,8 @@ func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	if err := loadInputs(c); err != nil {
 		log.Fatalf("coordinator: %v", err) // workers cannot read the inputs themselves
 	}
+	c.statePath = filepath.Join(c.outDir, stateFileName) // persistence on: off in unit tests
+	restoreState(c)                                      // a restarted coordinator continues the job (2.2)
 	c.server()
 	return c
 }
