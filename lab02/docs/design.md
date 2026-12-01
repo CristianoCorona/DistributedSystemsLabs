@@ -207,6 +207,22 @@ counter can drift.
 **`MR_SPECULATE=0`** turns speculation off (read once by `newCoordinator`;
 default on). It exists to compare with the 10 s timeout alone.
 
+**Known limits.**
+- **Every `RequestTask` scans all tasks.** Looking for an idle task, a late
+  task and a speculative candidate, and counting the running backups
+  (`backupsRunning`), each walks the task slices: O(M + R) per request.
+  That is fine for this lab's 18 tasks. At scale it would need idle queues
+  and counters updated on every transition. A backup counter alone would
+  not change the complexity, and it could drift: a backup is cleared in
+  five places (an idle task handed out, a timeout, a completion in
+  `finish`, a reduce fetch failure, a map reset). That is why backups are
+  counted from the tasks.
+- **A straggler that won raises the threshold.** The durations come from
+  the winning attempt only (`finish`). A straggler that was copied and lost
+  never counts. One that won (it was never copied, or it finished before
+  its copy) raises the longest duration, so later stragglers as slow as it
+  are not copied. This is accepted: the rule never copies a normal task.
+
 ## Coordinator failure (2.2)
 
 An unreachable coordinator may be restarting, so it no longer means "the

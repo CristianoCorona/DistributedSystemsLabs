@@ -214,11 +214,18 @@ func (c *Coordinator) pickTask(tasks []task, stats *durations, now time.Time, wo
 // backup yet and run on another worker. Among the candidates it picks the one
 // with the longest estimated time left (LATE). At most speculativeCap backups
 // run at once, counted from the tasks themselves, so no counter can drift.
+//
+// The durations come from the winning attempt only (finish). A straggler that
+// was copied and lost never raises the threshold. One that won (it was never
+// copied, or it finished before its copy) does, and later stragglers as slow
+// as it are then not copied. Accepted: the rule never copies a normal task.
 func (c *Coordinator) speculative(tasks []task, stats *durations, now time.Time, worker string) int {
 	if !c.speculate || stats.count == 0 || c.backupsRunning() >= c.speculativeCap {
 		return -1 // off, nothing to compare with yet, or enough copies running
 	}
 	threshold := minSpeculateAfter
+	// time.Duration(stats.count) is only the type conversion Go requires to
+	// divide a Duration (an int64 of nanoseconds): the count is a plain scalar.
 	if twiceMean := 2 * stats.sum / time.Duration(stats.count); twiceMean > threshold {
 		threshold = twiceMean
 	}
@@ -226,18 +233,21 @@ func (c *Coordinator) speculative(tasks []task, stats *durations, now time.Time,
 		threshold = stats.max
 	}
 
-	best, bestLeft := -1, -1.0
+	taskToSpeculate, maxTimeLeft := -1, -1.0
 	for i := range tasks {
 		t := &tasks[i]
 		elapsed := now.Sub(t.current.startTime)
+		// Not a candidate if: it is not in progress; it already has a backup;
+		// it runs on the asking worker (a copy there would gain nothing); or
+		// it has not run longer than the threshold.
 		if t.state != inProgress || t.backup != nil || t.current.worker == worker || elapsed <= threshold {
-			continue // a copy on the worker already running it would gain nothing
+			continue
 		}
-		if left := timeLeft(t.current.progress, elapsed); left > bestLeft {
-			best, bestLeft = i, left
+		if left := timeLeft(t.current.progress, elapsed); left > maxTimeLeft {
+			taskToSpeculate, maxTimeLeft = i, left
 		}
 	}
-	return best
+	return taskToSpeculate
 }
 
 // timeLeft is LATE's estimate of an attempt's remaining time, in seconds:
