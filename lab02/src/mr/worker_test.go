@@ -558,3 +558,35 @@ func TestTaskProgressStages(t *testing.T) {
 	}
 	check("reduce", reduceProgress, 1.0/3)
 }
+
+// TestSlowdown: MR_SLOW is parsed as a duration; unset or invalid means no
+// slowdown.
+func TestSlowdown(t *testing.T) {
+	for v, want := range map[string]time.Duration{"": 0, "20s": 20 * time.Second, "250ms": 250 * time.Millisecond, "soon": 0, "-1s": 0} {
+		t.Setenv("MR_SLOW", v)
+		if got := slowdown(); got != want {
+			t.Errorf("MR_SLOW=%q: got %v, want %v", v, got, want)
+		}
+	}
+}
+
+// TestSlowAt: the wrapped setter passes every value on, and sleeps once, the
+// first time the progress reaches the given stage.
+func TestSlowAt(t *testing.T) {
+	var got []float64
+	set := slowAt(func(v float64) { got = append(got, v) }, 0.5, 50*time.Millisecond)
+
+	start := time.Now()
+	set(0.2)
+	if time.Since(start) >= 50*time.Millisecond {
+		t.Fatal("slept before the stage was reached")
+	}
+	set(0.5)
+	set(0.7)
+	if d := time.Since(start); d < 50*time.Millisecond || d >= 100*time.Millisecond {
+		t.Errorf("took %v, want one sleep of 50 ms", d)
+	}
+	if len(got) != 3 || got[0] != 0.2 || got[1] != 0.5 || got[2] != 0.7 {
+		t.Errorf("values passed on: %v, want [0.2 0.5 0.7]", got)
+	}
+}

@@ -79,6 +79,8 @@ From `lab02/`:
 | A loopback or unspecified advertised address is refused only with a coordinator on another machine | `TestCheckAdvertised` |
 | The progress reporter sends the latest value every interval while a task runs, and nothing after it stops | `TestProgressReporterIsPeriodic` |
 | Map progress is 0.5 when `mapf` returns and ends at 1; reduce progress goes through its thirds and ends at 1; neither goes back | `TestTaskProgressStages` |
+| `MR_SLOW` is parsed as a duration; unset, invalid or negative means no slowdown | `TestSlowdown` |
+| The `MR_SLOW` wrapper passes every progress value on and sleeps once, when the stage is first reached | `TestSlowAt` |
 | A re-executed map task replaces the files of an earlier attempt | `TestDoMapReplacesEarlierAttempt` |
 | Reduce groups values by key: one `key value` line per key, each key in one file, correct counts | `TestDoReduceGroupsAndCounts` |
 | A reduce task with a missing input fails and writes nothing | `TestDoReduceMissingIntermediate` |

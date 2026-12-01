@@ -78,6 +78,7 @@ func Worker(mapf func(string, string) []KeyValue,
 	workerID := newWorkerID() // chosen once: every request and report carries it
 	// MR_VERBOSE=1: log local fallbacks, as the coordinator logs resets.
 	verbose := os.Getenv("MR_VERBOSE") == "1"
+	slow := slowdown() // MR_SLOW: make this worker a straggler, to demonstrate speculation (2.3)
 
 	// The file server always runs, also in basic mode, so test-mr.sh uses the
 	// same fetch path as a multi-machine run.
@@ -104,7 +105,7 @@ func Worker(mapf func(string, string) []KeyValue,
 		switch reply.Type {
 		case MapTask:
 			p := startProgressReporter(progressArgs(workerID, reply), sendProgress)
-			err := doMap(reply, mapf, dir, p.set)
+			err := doMap(reply, mapf, dir, slowAt(p.set, 0.5, slow)) // slowed once mapf has returned
 			p.stop()
 			if err != nil {
 				// Do not report: the coordinator gives the task to another
@@ -120,7 +121,7 @@ func Worker(mapf func(string, string) []KeyValue,
 		case ReduceTask:
 			fetch := func(x, y int) ([]byte, error) { return fetchOrLocal(reply.MapAddrs, x, y, dir, verbose) }
 			p := startProgressReporter(progressArgs(workerID, reply), sendProgress)
-			err := doReduce(reply, reducef, dir, fetch, p.set)
+			err := doReduce(reply, reducef, dir, fetch, slowAt(p.set, 2.0/3.0, slow)) // slowed after the sort
 			p.stop()
 			if err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
@@ -364,6 +365,43 @@ func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt in
 	args := ReportTaskArgs{WorkerID: workerID, Addr: addr, Type: taskType, TaskID: taskID, Attempt: attempt, Output: output}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
+}
+
+// slowdown returns how long MR_SLOW (a duration such as "20s") asks this
+// worker to sleep in each task, or 0 if it is unset or invalid (an invalid
+// value is logged). The assignment asks to slow down a worker on purpose to
+// compare speculation with the timeout; this is done in our worker, not in a
+// plugin, because the plugins belong to the lab and must not change.
+func slowdown() time.Duration {
+	v := os.Getenv("MR_SLOW")
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		log.Printf("worker: ignoring MR_SLOW=%q: not a duration such as 20s", v)
+		return 0
+	}
+	return d
+}
+
+// slowAt wraps a progress setter so that the task sleeps for d the first time
+// its progress reaches at (if d > 0). The sleep happens inside the task,
+// while the progress reporter keeps sending reports, so the worker looks
+// alive but slow: a straggler, not a crashed worker. doMap and doReduce keep
+// their signatures: they only see a setter.
+func slowAt(set func(float64), at float64, d time.Duration) func(float64) {
+	if d <= 0 {
+		return set
+	}
+	slept := false
+	return func(v float64) {
+		set(v)
+		if !slept && v >= at {
+			slept = true // once per task: the wrapper is made for each task
+			time.Sleep(d)
+		}
+	}
 }
 
 // progressArgs returns the ReportTaskProgress arguments for the task in reply,

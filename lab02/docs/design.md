@@ -208,6 +208,7 @@ The worker also reads:
 |---|---|---|
 | `MR_WORKER_ADDR` | address the file server listens on; the worker advertises the address actually bound (`listener.Addr()`), never port 0 | `127.0.0.1:0` |
 | `MR_DATA_DIR` | directory for this worker's `mr-X-Y` and `mr-out-Y` files; must be empty when the worker starts | `.` |
+| `MR_SLOW` | a duration such as `20s`: in every task, the worker sleeps this long after `mapf` returns (map) or after the sort (reduce), while its progress reports go on. It makes the worker a live straggler, to demonstrate speculation (2.3). It is done in our worker, not in a plugin, because the plugins belong to the lab. An invalid value is logged and ignored | unset: no slowdown |
 
 If `MR_COORDINATOR` names another machine (not loopback, not `localhost`)
 and the advertised address is loopback or unspecified (`0.0.0.0`, `::`),

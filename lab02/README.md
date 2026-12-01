@@ -64,6 +64,33 @@ on the coordinator's machine only (`cat mr-out-* | sort`). Workers keep a
 copy in their `MR_DATA_DIR`. Set `MR_VERBOSE=1` for the coordinator to log
 assignments, fetch failures and map resets.
 
+## Demonstrating speculation (2.3)
+
+Run wc with three workers, one of them slowed down by `MR_SLOW`: in every
+task, it sleeps 20 s while it keeps reporting progress, so it looks alive
+but slow. Run it twice from `src/main`, after building `wc.so` as above:
+first with `MR_SPECULATE=0` (the 10 s timeout alone), then with the default.
+
+```bash
+rm -f mr-*
+MR_SPECULATE=0 MR_VERBOSE=1 go run -race mrcoordinator.go pg-*.txt  # terminal 1; without MR_SPECULATE=0 the second time
+go run -race mrworker.go wc.so                                       # terminal 2
+go run -race mrworker.go wc.so                                       # terminal 3
+MR_SLOW=20s go run -race mrworker.go wc.so                           # terminal 4: the straggler
+cat mr-out-* | sort | more
+```
+
+- **With `MR_SPECULATE=0`** there is no "(speculative copy)" line. The
+  slow worker never times out, because it keeps reporting, so the job
+  waits for it: 20 s for each task it holds, about 45 s in our run (a
+  map, then a reduce).
+- **With the default**, about 7 s after the slow worker gets a task, the
+  coordinator logs `... attempt 2 -> worker <another> (speculative copy)`.
+  The copy finishes first, and the job ends in about 15 s (14 s in our
+  run).
+
+The output is the same in both runs.
+
 ## Tests
 
 From `lab02/`:
