@@ -46,6 +46,9 @@ From `lab02/`:
 | A reduce report stores `mr-out-Y` with the reported bytes before the task is done; a second report changes nothing (invariant 2) | `TestReduceReportStoresOutput` |
 | If the coordinator cannot store the output, the report fails and the task is not done | `TestReduceReportWriteFails` |
 | A map report writes no output file | `TestMapReportWritesNothing` |
+| A progress report updates the current attempt's progress and report time; reports from an old attempt or another worker are ignored | `TestProgressReportUpdatesAttempt` |
+| A progress report with an invalid type or task ID is ignored without panic | `TestProgressReportInvalidIgnored` |
+| The timeout counts from the last progress report: a reporting task is not reassigned after 10 s, a silent one is | `TestReportingTaskIsNotReassigned` |
 | A map task carries its input in `Content`; a reduce task carries every map's address in `MapAddrs` | `TestRequestTaskSendsContentAndMapAddrs` |
 | A fetch failure from the current attempt, at the holder's address, frees the reduce task and resets every map done there, and only those | `TestFetchFailureResetsHolderMaps` |
 | A fetch failure from a replaced attempt, or for a done reduce task, changes nothing | `TestFetchFailureStaleAttempt` |
@@ -60,6 +63,8 @@ From `lab02/`:
 | After a failed fetch the reducer uses its own copy of `mr-X-Y` if it has one; otherwise the error stands | `TestFetchOrLocalFallsBack` |
 | Once every reduce task is done the job is done, even with map tasks reset | `TestAllReducesDoneEndsJob` |
 | A loopback or unspecified advertised address is refused only with a coordinator on another machine | `TestCheckAdvertised` |
+| The progress reporter sends the latest value every interval while a task runs, and nothing after it stops | `TestProgressReporterIsPeriodic` |
+| Map progress is 0.5 when `mapf` returns and ends at 1; reduce progress goes through its thirds and ends at 1; neither goes back | `TestTaskProgressStages` |
 | A re-executed map task replaces the files of an earlier attempt | `TestDoMapReplacesEarlierAttempt` |
 | Reduce groups values by key: one `key value` line per key, each key in one file, correct counts | `TestDoReduceGroupsAndCounts` |
 | A reduce task with a missing input fails and writes nothing | `TestDoReduceMissingIntermediate` |

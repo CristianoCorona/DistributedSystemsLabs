@@ -70,6 +70,10 @@ type Coordinator struct {
 	speculativeCap    int     // how many tasks can run speculatively at the same time
 	slowNodeThreshold float64 // a worker with a progress score above this is considered slow
 	slowTaskThreshold float64 // a task with a progress rate below this is considered slow
+	// speculate turns on the speculative pass of pickTask. It is off for now:
+	// step (b) of 2.3 redesigns the rule (which task, when, the backup
+	// attempt and the cap) and then enables it.
+	speculate bool
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -99,7 +103,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Type = ExitTask
 
 	case c.mapsDone < len(c.mapTasks): // map phase: some map task is not done yet
-		id, late := c.pickTask(c.mapTasks, now, args.WorkerID)
+		id, why := c.pickTask(c.mapTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all maps taken, some still running
 			return nil
@@ -109,10 +113,10 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.FileName = c.mapTasks[id].filename
 		reply.Content = c.mapTasks[id].content // already in memory: no disk I/O under c.mu
 		reply.Attempt = c.mapTasks[id].attempt
-		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, late)
+		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, why)
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
-		id, late := c.pickTask(c.reduceTasks, now, args.WorkerID)
+		id, why := c.pickTask(c.reduceTasks, now, args.WorkerID)
 		if id < 0 {
 			reply.Type = WaitTask // all reduces taken, some still running
 			return nil
@@ -125,7 +129,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		for x := range c.mapTasks {
 			reply.MapAddrs[x] = c.mapTasks[x].addr
 		}
-		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, late)
+		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, why)
 
 	default: // every task is done (already caught by jobDone)
 		reply.Type = ExitTask
@@ -135,8 +139,9 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 
 // pickTask: returns the index of an idle or timed-out task and marks it in progress or -1 if there is none.
 // Also counts attempt, and records worker as the one running the new attempt.
-// late is true when the task is taken back from an attempt that timed out.
-func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id int, late bool) {
+// why says how the task was picked, for the log: "" for an idle task,
+// "reassigned after timeout", or "speculative copy".
+func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id int, why string) {
 
 	// First try to find an idle task
 	for i := range tasks {
@@ -145,7 +150,7 @@ func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id i
 			t.state = inProgress
 			t.current = run{worker: worker, startTime: now, lastReportTime: now} // replaces the late attempt, if any
 			t.attempt++
-			return i, false
+			return i, ""
 		}
 	}
 
@@ -155,26 +160,30 @@ func (c *Coordinator) pickTask(tasks []task, now time.Time, worker string) (id i
 		if t.state == inProgress && now.Sub(t.current.lastReportTime) > taskTimeout {
 			t.current = run{worker: worker, startTime: now, lastReportTime: now} // replaces the late attempt, if any
 			t.attempt++
-			return i, true
+			return i, "reassigned after timeout"
 		}
+	}
+
+	if !c.speculate {
+		return -1, "" // off until step (b) of 2.3: see the field's comment
 	}
 
 	// Then try to find a task that is eligible for speculative execution (in progress but not timed out).
 	if c.speculativeTasks >= c.speculativeCap ||
 		c.workers[worker].progressScoreSum <= c.slowNodeThreshold {
-		return -1, false // too many speculative tasks already or the worker is too slow
+		return -1, "" // too many speculative tasks already or the worker is too slow
 	}
 
 	for i := range tasks {
 		t := &tasks[i] // pointer, so the changes below modify the slice element
 		if t.state == inProgress && c.isSlowTask(t, now) {
 			t.state = inProgress
-			t.current = run{worker: worker, startTime: now} // replaces the slow attempt, if any
+			t.current = run{worker: worker, startTime: now, lastReportTime: now} // replaces the slow attempt, if any
 			t.attempt++
-			return i, true
+			return i, "speculative copy"
 		}
 	}
-	return -1, false
+	return -1, ""
 }
 
 func (c *Coordinator) isSlowTask(t *task, now time.Time) bool {
@@ -192,13 +201,12 @@ func (c *Coordinator) isSlowTask(t *task, now time.Time) bool {
 }
 
 // logAssign logs one task assignment when MR_VERBOSE=1.
-func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, late bool) {
+func (c *Coordinator) logAssign(typ TaskType, id, attempt int, worker string, why string) {
 	if !c.verbose {
 		return
 	}
-	why := ""
-	if late {
-		why = " (reassigned after timeout)"
+	if why != "" {
+		why = " (" + why + ")"
 	}
 	log.Printf("coordinator: %v %d attempt %d -> worker %s%s", typ, id, attempt, worker, why)
 }
@@ -360,6 +368,11 @@ func (c *Coordinator) logf(format string, args ...interface{}) {
 	}
 }
 
+// ReportTaskProgress is called by a worker every progressInterval while it
+// runs a task (2.3). It records the progress and the time of the report in
+// the task's current attempt; the timeout counts from the last report. Reports
+// for another worker or attempt are stale and ignored, and so are invalid
+// ones: a panic here would kill the coordinator (net/rpc does not recover).
 func (c *Coordinator) ReportTaskProgress(args *ReportProgressArgs, reply *ReportProgressReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -371,6 +384,11 @@ func (c *Coordinator) ReportTaskProgress(args *ReportProgressArgs, reply *Report
 		tasks = c.mapTasks
 	case ReduceTask:
 		tasks = c.reduceTasks
+	default:
+		return nil // not a task type: ignore
+	}
+	if args.TaskID < 0 || args.TaskID >= len(tasks) {
+		return nil // invalid id: ignore
 	}
 	task := &tasks[args.TaskID]
 

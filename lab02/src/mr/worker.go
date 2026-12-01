@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -35,6 +36,10 @@ func (a ByKey) Less(i, j int) bool { return a[i].Key < a[j].Key }
 
 // How long a worker should sleep after a WaitTask before asking again
 const waitInterval = 500 * time.Millisecond
+
+// progressInterval: how often a worker reports the progress of its current
+// task to the coordinator (2.3). A variable, so tests can shorten it.
+var progressInterval = time.Second
 
 // Fetching an intermediate file from another worker: fetchAttempts tries,
 // fetchRetryDelay apart (3 tries over about 2 s), so a brief network error
@@ -98,18 +103,26 @@ func Worker(mapf func(string, string) []KeyValue,
 
 		switch reply.Type {
 		case MapTask:
-			if err := doMap(reply, mapf, dir, workerID); err != nil {
+			p := startProgressReporter(progressArgs(workerID, reply), sendProgress)
+			err := doMap(reply, mapf, dir, p.set)
+			p.stop()
+			if err != nil {
 				// Do not report: the coordinator gives the task to another
 				// worker after its timeout.
 				log.Printf("map task %d failed: %v", reply.TaskID, err)
 				continue
 			}
-			log.Printf("map task %d finished", reply.TaskID)
+			if verbose {
+				log.Printf("map task %d finished", reply.TaskID)
+			}
 			reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt, nil)
 
 		case ReduceTask:
 			fetch := func(x, y int) ([]byte, error) { return fetchOrLocal(reply.MapAddrs, x, y, dir, verbose) }
-			if err := doReduce(reply, reducef, dir, fetch, workerID); err != nil {
+			p := startProgressReporter(progressArgs(workerID, reply), sendProgress)
+			err := doReduce(reply, reducef, dir, fetch, p.set)
+			p.stop()
+			if err != nil {
 				log.Printf("reduce task %d failed: %v", reply.TaskID, err)
 				var fe *fetchError
 				if errors.As(err, &fe) {
@@ -125,7 +138,9 @@ func Worker(mapf func(string, string) []KeyValue,
 				log.Printf("reduce task %d: reading its output: %v", reply.TaskID, err)
 				continue // not reported: reassigned after the timeout
 			}
-			log.Printf("reduce task %d finished", reply.TaskID)
+			if verbose {
+				log.Printf("reduce task %d finished", reply.TaskID)
+			}
 			reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt, output)
 
 		case WaitTask:
@@ -167,69 +182,17 @@ func removeAll(files []*os.File) {
 	}
 }
 
-// func readMapInput(workerID string, fileName string, taskID int, attempt int) (string, error) {
-// 	file, err := os.Open(fileName)
-// 	if err != nil {
-// 		return "", fmt.Errorf("failed to open file %s: %v", fileName, err)
-// 	}
-// 	defer file.Close()
-
-// 	info, err := file.Stat()
-// 	if err != nil {
-// 		return "", fmt.Errorf("failed to get file info for %s: %v", fileName, err)
-// 	}
-// 	totalSize := info.Size()
-
-// 	if totalSize == 0 {
-// 		return "", nil // Return empty string for empty files
-// 	}
-
-// 	buf := make([]byte, totalSize)
-// 	chunkSize := float64(totalSize) / 10 // Read in 10 chunks for progress reporting
-// 	nrReads := 0
-// 	readBytes := 0
-// 	for {
-// 		upperBound := int(float64(nrReads+1) * chunkSize)
-// 		if upperBound > len(buf) {
-// 			upperBound = len(buf)
-// 		}
-// 		n, err := file.Read(buf[readBytes:upperBound])
-// 		if err == io.EOF {
-// 			break
-// 		}
-// 		if err != nil {
-// 			return "", fmt.Errorf("failed to read file %s: %v", fileName, err)
-// 		}
-// 		nrReads += 1
-// 		readBytes += n
-
-// 		log.Printf("Worker %s read %d bytes from %s (total size: %d bytes, progress: %.2f%%)", workerID, n, fileName, totalSize, float64(readBytes)/float64(totalSize)*100)
-
-// 		if readBytes >= int(totalSize) {
-// 			break
-// 		}
-
-// 		args := ReportProgressArgs{
-// 			WorkerID: workerID,
-// 			Type:     MapTask,
-// 			TaskID:   taskID,
-// 			Attempt:  attempt,
-// 			Progress: float64(readBytes) / float64(totalSize),
-// 		}
-// 		reply := ReportProgressReply{}
-// 		call("Coordinator.ReportProgress", &args, &reply)
-
-// 	}
-// 	return string(buf), nil
-// }
-
-// runs reply.TaskID: it reads the input file, calls mapf, and
+// runs reply.TaskID: it calls mapf on the input sent by the coordinator
+// (reply.Content), and
 // splits the resulting pairs into reply.NReduce intermediate files dir/mr-X-Y,
 // where X is the map task number and Y the reduce task number.
-func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir string, workerID string) error {
+// setProgress receives the task's progress: 0 while mapf runs (a black box),
+// 0.5 when it returns, then up to 1 while the pairs are written.
+func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir string, setProgress func(float64)) error {
 	// Pass the file name exactly as received: the indexer app uses it as the
 	// document name in its output. The file itself may not exist on this machine.
 	kva := mapf(reply.FileName, string(reply.Content))
+	setProgress(0.5)
 
 	// one temp file and one JSON encoder per reduce bucket.
 	tmpFiles := make([]*os.File, reply.NReduce)
@@ -255,18 +218,7 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 			return err
 		}
 
-		if i%(len(kva)/10+1) == 0 { // Report progress every 10% of the map tasks
-			args := ReportProgressArgs{
-				WorkerID: workerID,
-				Type:     MapTask,
-				TaskID:   reply.TaskID,
-				Attempt:  reply.Attempt,
-				Progress: float64(i+1) / float64(len(kva)), // Reading intermediate files is 1/3 of the reduce task
-			}
-			progressReply := ReportProgressReply{}
-			// log.Printf("Worker %s reporting progress for map task %d: %.2f. i: %d. len/10: %d", workerID, reply.TaskID, args.Progress, i, len(kva)/10+1)
-			call("Coordinator.ReportTaskProgress", &args, &progressReply)
-		}
+		setProgress(0.5 + 0.5*float64(i+1)/float64(len(kva))) // writing the pairs is the second half
 	}
 
 	// Close every file, then rename it to its final name to mr-X-Y.. Until the rename,
@@ -291,9 +243,10 @@ func doMap(reply RequestTaskReply, mapf func(string, string) []KeyValue, dir str
 // task (mr-0-Y ... mr-(NMap-1)-Y) through fetch, sorts the pairs by key, calls
 // reducef once per distinct key, and writes the results to dir/mr-out-Y.
 // fetch(x, y) returns the bytes of mr-x-y: the worker fetches them over RPC,
-// tests read local files.
+// tests read local files. setProgress receives the task's progress: fetching,
+// sorting and reducing count for one third each.
 func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir string,
-	fetch func(x, y int) ([]byte, error), workerID string) error {
+	fetch func(x, y int) ([]byte, error), setProgress func(float64)) error {
 	// Read every intermediate key/value pair for this bucket
 	var kva []KeyValue
 	for x := 0; x < reply.NMap; x++ {
@@ -309,32 +262,14 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 
 		kva = append(kva, f...)
 
-		if x%(reply.NMap/10+1) == 0 { // Report progress every 10% of the map tasks
-			args := ReportProgressArgs{
-				WorkerID: workerID,
-				Type:     ReduceTask,
-				TaskID:   reply.TaskID,
-				Attempt:  reply.Attempt,
-				Progress: (float64(x+1) / float64(reply.NMap)) * (1.0 / 3.0), // Reading intermediate files is 1/3 of the reduce task
-			}
-			reply := ReportProgressReply{}
-			call("Coordinator.ReportTaskProgress", &args, &reply)
-		}
+		setProgress(float64(x+1) / float64(reply.NMap) / 3) // fetching is the first third
 	}
 
 	//then sort
 
 	sort.Sort(ByKey(kva))
 
-	progressArgs := ReportProgressArgs{
-		WorkerID: workerID,
-		Type:     ReduceTask,
-		TaskID:   reply.TaskID,
-		Attempt:  reply.Attempt,
-		Progress: 2.0 / 3.0, // Sorting is 1/3 of the reduce task
-	}
-	progressReply := ReportProgressReply{}
-	call("Coordinator.ReportTaskProgress", &progressArgs, &progressReply)
+	setProgress(2.0 / 3.0) // sorting is the second third
 
 	tmp, err := os.CreateTemp(dir, "mr-tmp-*")
 	if err != nil {
@@ -369,15 +304,7 @@ func doReduce(reply RequestTaskReply, reducef func(string, []string) string, dir
 
 		i = j
 
-		progressArgs := ReportProgressArgs{
-			WorkerID: workerID,
-			Type:     ReduceTask,
-			TaskID:   reply.TaskID,
-			Attempt:  reply.Attempt,
-			Progress: 2.0/3.0 + (float64(i)/float64(len(kva)))*(1.0/3.0), // Reducing is 1/3 of the reduce task
-		}
-		progressReply := ReportProgressReply{}
-		call("Coordinator.ReportTaskProgress", &progressArgs, &progressReply)
+		setProgress(2.0/3.0 + float64(i)/float64(len(kva))/3) // reducing is the last third
 	}
 
 	if err := tmp.Close(); err != nil {
@@ -437,6 +364,66 @@ func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt in
 	args := ReportTaskArgs{WorkerID: workerID, Addr: addr, Type: taskType, TaskID: taskID, Attempt: attempt, Output: output}
 	reply := ReportTaskReply{}
 	call("Coordinator.ReportTask", &args, &reply)
+}
+
+// progressArgs returns the ReportTaskProgress arguments for the task in reply,
+// without the progress value, which the reporter fills in.
+func progressArgs(workerID string, reply RequestTaskReply) ReportProgressArgs {
+	return ReportProgressArgs{WorkerID: workerID, Type: reply.Type, TaskID: reply.TaskID, Attempt: reply.Attempt}
+}
+
+// sendProgress sends one progress report to the coordinator. A failed call is
+// ignored: the next one comes a progressInterval later.
+func sendProgress(args ReportProgressArgs) {
+	call("Coordinator.ReportTaskProgress", &args, &ReportProgressReply{})
+}
+
+// progressReporter sends the progress of one running task to the coordinator
+// every progressInterval, from its own goroutine, so the task code only
+// records the latest value (set) and never waits for an RPC.
+type progressReporter struct {
+	mu    sync.Mutex
+	value float64       // latest progress, 0 to 1; protected by mu
+	quit  chan struct{} // closed by stop
+	done  chan struct{} // closed when the goroutine has returned
+}
+
+// startProgressReporter starts the goroutine that calls send with args and
+// the latest progress every progressInterval, until stop is called.
+func startProgressReporter(args ReportProgressArgs, send func(ReportProgressArgs)) *progressReporter {
+	p := &progressReporter{quit: make(chan struct{}), done: make(chan struct{})}
+	interval := progressInterval // read once: tests may change it between tasks
+	go func() {
+		defer close(p.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.quit:
+				return
+			case <-ticker.C:
+				p.mu.Lock()
+				args.Progress = p.value
+				p.mu.Unlock()
+				send(args) // outside mu: set never waits for the RPC
+			}
+		}
+	}()
+	return p
+}
+
+// set records the task's latest progress; the next report sends it.
+func (p *progressReporter) set(v float64) {
+	p.mu.Lock()
+	p.value = v
+	p.mu.Unlock()
+}
+
+// stop ends the reports and waits for the goroutine, so no report for this
+// task is sent after the task's own report.
+func (p *progressReporter) stop() {
+	close(p.quit)
+	<-p.done
 }
 
 // reportFetchFailure tells the coordinator that attempt attempt of reduce

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -101,6 +102,9 @@ func withContent(t *testing.T, reply RequestTaskReply) RequestTaskReply {
 	return reply
 }
 
+// noProgress is a progress setter for tests that do not check progress.
+func noProgress(float64) {}
+
 // localFetch returns a fetch function for doReduce that reads mr-x-y from
 // dir, standing in for the RPC to the worker that holds the file.
 func localFetch(dir string) func(x, y int) ([]byte, error) {
@@ -121,7 +125,7 @@ func TestDoMapPartitionsByKey(t *testing.T) {
 
 	const nReduce = 5
 	reply := RequestTaskReply{Type: MapTask, TaskID: 4, FileName: input, NReduce: nReduce}
-	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 
@@ -155,7 +159,7 @@ func TestDoMapCreatesEmptyFiles(t *testing.T) {
 
 	const nReduce = 4
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: nReduce}
-	if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 		t.Fatalf("doMap: %v", err)
 	}
 	for y := 0; y < nReduce; y++ {
@@ -175,7 +179,7 @@ func TestDoMapReplacesEarlierAttempt(t *testing.T) {
 	}
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}
 	for attempt := 1; attempt <= 2; attempt++ {
-		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 			t.Fatalf("attempt %d: %v", attempt, err)
 		}
 	}
@@ -201,7 +205,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		reply := RequestTaskReply{Type: MapTask, TaskID: x, FileName: path, NReduce: nReduce}
-		if err := doMap(withContent(t, reply), wordMap, dir); err != nil {
+		if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err != nil {
 			t.Fatalf("doMap %d: %v", x, err)
 		}
 	}
@@ -210,7 +214,7 @@ func TestDoReduceGroupsAndCounts(t *testing.T) {
 	got := map[string]string{}
 	for y := 0; y < nReduce; y++ {
 		reply := RequestTaskReply{Type: ReduceTask, TaskID: y, NMap: len(inputs)}
-		if err := doReduce(reply, countReduce, dir, localFetch(dir)); err != nil {
+		if err := doReduce(reply, countReduce, dir, localFetch(dir), noProgress); err != nil {
 			t.Fatalf("doReduce %d: %v", y, err)
 		}
 		out := readOrEmpty(t, filepath.Join(dir, "mr-out-"+strconv.Itoa(y)))
@@ -249,10 +253,10 @@ func TestDoReduceMissingIntermediate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only map task 0 runs, but the reduce task expects two map tasks.
-	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir, noProgress); err != nil {
 		t.Fatal(err)
 	}
-	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir, localFetch(dir))
+	err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 2}, countReduce, dir, localFetch(dir), noProgress)
 	if err == nil {
 		t.Fatal("doReduce with a missing mr-1-0: want an error, got nil")
 	}
@@ -270,7 +274,7 @@ func TestDoReduceFailureKeepsOldOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No intermediate files at all: the reduce task must fail.
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir), noProgress); err == nil {
 		t.Fatal("want an error, got nil")
 	}
 	if got := readOrEmpty(t, filepath.Join(dir, "mr-out-0")); got != "good output\n" {
@@ -319,7 +323,7 @@ func TestDoMapFailureKeepsOldOutput(t *testing.T) {
 	blockName(t, dir, intermediateName(0, 1))
 
 	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 2}
-	if err := doMap(withContent(t, reply), wordMap, dir); err == nil {
+	if err := doMap(withContent(t, reply), wordMap, dir, noProgress); err == nil {
 		t.Fatal("doMap with a blocked output name: want an error, got nil")
 	}
 	// mr-0-0 may hold the old attempt or a complete new one, never a
@@ -341,11 +345,11 @@ func TestDoReduceFailureRemovesTempFile(t *testing.T) {
 	if err := os.WriteFile(input, []byte("a b"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir); err != nil {
+	if err := doMap(withContent(t, RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}), wordMap, dir, noProgress); err != nil {
 		t.Fatal(err)
 	}
 	blockName(t, dir, "mr-out-0")
-	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir)); err == nil {
+	if err := doReduce(RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}, countReduce, dir, localFetch(dir), noProgress); err == nil {
 		t.Fatal("doReduce with a blocked output name: want an error, got nil")
 	}
 	noTempFiles(t, dir)
@@ -478,4 +482,79 @@ func TestCheckAdvertised(t *testing.T) {
 			t.Errorf("checkAdvertised(%s %s, %s) = %v, want error: %v", tc.network, tc.coord, tc.advertised, err, tc.wantErr)
 		}
 	}
+}
+
+// TestProgressReporterIsPeriodic: the reporter sends the latest progress
+// every progressInterval while the task runs, and nothing after stop.
+func TestProgressReporterIsPeriodic(t *testing.T) {
+	defer func(old time.Duration) { progressInterval = old }(progressInterval)
+	progressInterval = 10 * time.Millisecond
+
+	var mu sync.Mutex // protects sent, written by the reporter's goroutine
+	var sent []float64
+	send := func(args ReportProgressArgs) {
+		mu.Lock()
+		sent = append(sent, args.Progress)
+		mu.Unlock()
+	}
+
+	p := startProgressReporter(ReportProgressArgs{WorkerID: "w", Type: MapTask}, send)
+	p.set(0.3)
+	time.Sleep(100 * time.Millisecond) // about 10 intervals
+	p.stop()
+
+	mu.Lock()
+	n, last := len(sent), 0.0
+	if n > 0 {
+		last = sent[n-1]
+	}
+	mu.Unlock()
+	if n < 3 {
+		t.Fatalf("%d reports in about 10 intervals, want several", n)
+	}
+	if last != 0.3 {
+		t.Errorf("last report sent progress %v, want the latest value 0.3", last)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != n {
+		t.Errorf("%d reports sent after stop", len(sent)-n)
+	}
+}
+
+// TestTaskProgressStages: doMap reports 0.5 when mapf returns and ends at 1;
+// doReduce goes through its three thirds and ends at 1; both never go back.
+func TestTaskProgressStages(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(input, []byte("a b c a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, got []float64, first float64) {
+		t.Helper()
+		if len(got) == 0 || got[0] != first || got[len(got)-1] != 1 {
+			t.Fatalf("%s progress %v: want it to start at %v and end at 1", name, got, first)
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i] < got[i-1] {
+				t.Fatalf("%s progress went back: %v", name, got)
+			}
+		}
+	}
+
+	var mapProgress []float64
+	reply := RequestTaskReply{Type: MapTask, TaskID: 0, FileName: input, NReduce: 1}
+	if err := doMap(withContent(t, reply), wordMap, dir, func(v float64) { mapProgress = append(mapProgress, v) }); err != nil {
+		t.Fatal(err)
+	}
+	check("map", mapProgress, 0.5)
+
+	var reduceProgress []float64
+	rreply := RequestTaskReply{Type: ReduceTask, TaskID: 0, NMap: 1}
+	if err := doReduce(rreply, countReduce, dir, localFetch(dir), func(v float64) { reduceProgress = append(reduceProgress, v) }); err != nil {
+		t.Fatal(err)
+	}
+	check("reduce", reduceProgress, 1.0/3)
 }

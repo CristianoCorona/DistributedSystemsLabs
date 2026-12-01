@@ -109,6 +109,33 @@ maps are reset a second time, the coordinator always logs an error that
 names it and points at the security group: a dead worker gets no new maps,
 so it was alive but unreachable.
 
+## Progress reports (2.3)
+
+While a task runs, the worker reports its progress (0 to 1) with
+`Coordinator.ReportTaskProgress(WorkerID, Type, TaskID, Attempt,
+Progress)`. A goroutine started for each task sends the latest value every
+`progressInterval` (1 s) and stops before the task's own report. `doMap` and
+`doReduce` only record the value through a setter, so a report never slows
+down the task, and the number of reports does not depend on the number of
+keys.
+
+| Task | Stages |
+|---|---|
+| map | 0 while `mapf` runs (a black box), 0.5 when it returns, 0.5 to 1 while the pairs are written to `mr-X-Y` |
+| reduce | fetching `mr-X-Y` (0 to 1/3), sorting (2/3), reducing the keys (2/3 to 1) |
+
+The coordinator stores the progress and the time of the report in the
+task's current attempt. A report for another worker or attempt is stale and
+ignored, and so is an invalid one: net/rpc does not recover from a panic in
+a handler.
+
+The 10 s timeout now counts from the last progress report, not from the
+assignment. A slow but live worker is therefore not declared dead. The
+consequence: a worker that is alive but stuck (its reporter keeps running
+while the task makes no progress) no longer times out. Only speculative
+execution, step (b) of 2.3, will recover such a task. Speculation is off
+for now (`Coordinator.speculate` is false).
+
 ## Transport
 
 `coordinatorAddr()` in `rpc.go` decides where the coordinator listens and

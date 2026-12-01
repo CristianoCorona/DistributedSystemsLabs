@@ -314,13 +314,13 @@ func TestAssignmentRecordsWorker(t *testing.T) {
 	c := newCoordinator([]string{"a"}, 1)
 
 	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"})
-	if got, want := c.mapTasks[0].current, (run{worker: "w1", startTime: t0}); got != want {
+	if got, want := c.mapTasks[0].current, (run{worker: "w1", startTime: t0, lastReportTime: t0}); got != want {
 		t.Fatalf("after first assignment current = %+v, want %+v", got, want)
 	}
 
 	late := t0.Add(taskTimeout + time.Second)
 	requestAs(t, c, late, RequestTaskArgs{WorkerID: "w2"})
-	if got, want := c.mapTasks[0].current, (run{worker: "w2", startTime: late}); got != want {
+	if got, want := c.mapTasks[0].current, (run{worker: "w2", startTime: late, lastReportTime: late}); got != want {
 		t.Fatalf("after reassignment current = %+v, want %+v", got, want)
 	}
 }
@@ -431,6 +431,7 @@ func TestFetchFailureResetsHolderMaps(t *testing.T) {
 func TestFetchFailureStaleAttempt(t *testing.T) {
 	c := reducePhase(t, []string{"h1:1"}, 2)
 	late := t0.Add(taskTimeout + time.Second)
+	request(t, c, late) // idle tasks come before late ones: this one gets reduce 1
 	if r := request(t, c, late); r.Type != ReduceTask || r.TaskID != 0 || r.Attempt != 2 {
 		t.Fatalf("want reduce 0 reassigned as attempt 2, got %v %d attempt %d", r.Type, r.TaskID, r.Attempt)
 	}
@@ -680,5 +681,75 @@ func TestMapReportWritesNothing(t *testing.T) {
 
 	if names := listDir(t, c.outDir); len(names) != 0 {
 		t.Fatalf("a map report wrote %v", names)
+	}
+}
+
+// progressReport sends a ReportTaskProgress to c at time now, as a worker's
+// periodic reporter would.
+func progressReport(t *testing.T, c *Coordinator, now time.Time, args ReportProgressArgs) {
+	t.Helper()
+	c.now = func() time.Time { return now }
+	if err := c.ReportTaskProgress(&args, &ReportProgressReply{}); err != nil {
+		t.Fatalf("ReportTaskProgress(%+v) returned error: %v", args, err)
+	}
+}
+
+// TestProgressReportUpdatesAttempt: a report from the current attempt
+// records its progress and time; a report from an old attempt or from
+// another worker is stale and changes nothing.
+func TestProgressReportUpdatesAttempt(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"}) // map 0, attempt 1
+
+	t3 := t0.Add(3 * time.Second)
+	progressReport(t, c, t3, ReportProgressArgs{WorkerID: "w1", Type: MapTask, TaskID: 0, Attempt: 1, Progress: 0.4})
+	if cur := c.mapTasks[0].current; cur.progress != 0.4 || !cur.lastReportTime.Equal(t3) {
+		t.Fatalf("after a current report: progress %v, lastReportTime %v; want 0.4, %v", cur.progress, cur.lastReportTime, t3)
+	}
+
+	t5 := t0.Add(5 * time.Second)
+	progressReport(t, c, t5, ReportProgressArgs{WorkerID: "w1", Type: MapTask, TaskID: 0, Attempt: 2, Progress: 0.9}) // no attempt 2
+	progressReport(t, c, t5, ReportProgressArgs{WorkerID: "w2", Type: MapTask, TaskID: 0, Attempt: 1, Progress: 0.9}) // not w2's
+	if cur := c.mapTasks[0].current; cur.progress != 0.4 || !cur.lastReportTime.Equal(t3) {
+		t.Fatalf("stale reports changed the attempt: progress %v, lastReportTime %v", cur.progress, cur.lastReportTime)
+	}
+}
+
+// TestProgressReportInvalidIgnored: a report with a type that is not a task
+// or an out-of-range ID is ignored without error or panic (a panic in an
+// RPC handler would kill the coordinator).
+func TestProgressReportInvalidIgnored(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	request(t, c, t0)
+	for _, args := range []ReportProgressArgs{
+		{Type: WaitTask, TaskID: 0},
+		{Type: ExitTask, TaskID: 0},
+		{Type: TaskType(99), TaskID: 0},
+		{Type: MapTask, TaskID: -1},
+		{Type: MapTask, TaskID: 1},
+		{Type: ReduceTask, TaskID: 1},
+	} {
+		progressReport(t, c, t0, args) // fails the test on an error; a panic would crash it
+	}
+}
+
+// TestReportingTaskIsNotReassigned: the timeout counts from the last
+// progress report, so a task that keeps reporting is not reassigned after
+// 10 s, while a silent one is.
+func TestReportingTaskIsNotReassigned(t *testing.T) {
+	c := newCoordinator([]string{"a", "b"}, 1)
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"}) // map 0: will report
+	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w2"}) // map 1: silent
+
+	t8 := t0.Add(8 * time.Second)
+	progressReport(t, c, t8, ReportProgressArgs{WorkerID: "w1", Type: MapTask, TaskID: 0, Attempt: 1, Progress: 0.5})
+
+	late := t0.Add(taskTimeout + time.Second) // 11 s after the start, 3 s after map 0's report
+	r := requestAs(t, c, late, RequestTaskArgs{WorkerID: "w3"})
+	if r.Type != MapTask || r.TaskID != 1 {
+		t.Fatalf("at 11 s: got %v %d, want the silent map 1 reassigned", r.Type, r.TaskID)
+	}
+	if r := requestAs(t, c, late, RequestTaskArgs{WorkerID: "w4"}); r.Type != WaitTask {
+		t.Fatalf("at 11 s: got %v %d, want WaitTask (map 0 reported 3 s ago)", r.Type, r.TaskID)
 	}
 }
