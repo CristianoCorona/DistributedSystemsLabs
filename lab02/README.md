@@ -8,8 +8,9 @@ coordinator and workers on separate machines with worker-failure recovery
 execution of slow tasks (2.3).
 
 Based on the MIT 6.5840 (2023) lab skeleton. Our code lives in
-`src/mr/` (`coordinator.go`, `worker.go`, `rpc.go`); the files in
-`src/main/` are unchanged.
+`src/mr/` (`coordinator.go`, `worker.go`, `rpc.go`, `state.go`); the files
+in `src/main/` are unchanged, except for the added `test-mr-restart.sh`
+(Joon's 2.2 test).
 
 Assignment text: [`docs/assignment.md`](docs/assignment.md).
 Design decisions and their rationale: [`docs/design.md`](docs/design.md).
@@ -133,18 +134,21 @@ Test strategy, covered properties and mutation check:
 | Worker: reduce tasks, `mr-out-X` output in `%v %v` format | done | unit tests, `test-mr.sh` wc and indexer tests |
 | Atomic output (temp file + rename) | done | unit tests |
 | Workers exit when the job is done | done (`ExitTask`; an unreachable coordinator is retried for 30 s before the worker gives up) | unit tests (coordinator side), `test-mr.sh` early exit test |
-| `test-mr.sh` passes | done (`test-mr-many.sh 5`: 5 of 5, 2026-12-01) | see `docs/testing.md` |
-| 2.1: coordinator and workers on separate machines, over RPC (TCP with `MR_COORDINATOR`) | done | TCP runs on one machine; AWS run by hand |
+| `test-mr.sh` passes | done (`test-mr-many.sh 10`: 10 of 10, 2026-12-01, on the integrated code (2.1, 2.2, 2.3)) | see `docs/testing.md` |
+| 2.1: coordinator and workers on separate machines, over RPC (TCP with `MR_COORDINATOR`) | done | TCP runs on one machine; AWS rehearsal, 3 instances, 2026-12-01 (normal run, output identical to `mrsequential`) |
 | 2.1: intermediate files stay on their worker; reducers fetch them over RPC | done | unit tests, `test-mr.sh`, TCP runs with separate `MR_DATA_DIR`s |
 | 2.1: final `mr-out-X` files are sent to the coordinator | done | unit tests, TCP run (all output in the coordinator's directory) |
-| 2.1: a worker that dies after its maps: the lost maps are re-executed | done | unit tests, `test-mr.sh` crash test, TCP run with `kill -9`, AWS run with a killed worker |
+| 2.1: a worker that dies after its maps: the lost maps are re-executed | done | unit tests, `test-mr.sh` crash test, TCP run with `kill -9`, AWS rehearsal, 3 instances, 2026-12-01 (killed worker, output identical to `mrsequential`) |
 | 2.2: workers survive a coordinator outage (retry for 30 s) and exit only on `ExitTask` | done | unit tests, TCP run with `kill -9`, `test-mr-restart.sh` |
-| 2.2: a restarted coordinator continues the job from its saved state | done | unit tests, `test-mr-restart.sh` (5 of 5) |
+| 2.2: a restarted coordinator continues the job from its saved state | done | unit tests, `test-mr-restart.sh` (5 of 5), AWS rehearsal, 3 instances, 2026-12-01 (coordinator killed and restarted, output identical to `mrsequential`) |
 | 2.3: workers report their progress periodically (every second) | done | unit tests, TCP run counted with `strace` |
-| 2.3: the coordinator copies slow tasks onto idle workers (backup attempts, LATE) | done | unit tests, `MR_SLOW` demo (14 s with speculation, 44 s without) |
+| 2.3: the coordinator copies slow tasks onto idle workers (backup attempts, LATE) | done | unit tests, `MR_SLOW` demo (14 s with speculation, 44 s without), AWS rehearsal, 3 instances, 2026-12-01 (`MR_SLOW` straggler: 12 s with speculation, 44 s without; output identical to `mrsequential`) |
 | 2.3: no task runs more than once when no worker is slow or fails | done | unit tests, `test-mr.sh` job count test with speculation on |
 
 ## Known limitations
 
 - A task whose worker died is re-assigned only when another worker asks
   for work (see `docs/design.md`); if every worker is dead, the job stops.
+
+More limits are listed under "Known limits" in `docs/design.md`, in the
+coordinator failure (2.2) and speculative execution (2.3) sections.

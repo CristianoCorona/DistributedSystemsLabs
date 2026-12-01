@@ -106,9 +106,10 @@ From `lab02/`:
 
 To check that the tests distinguish correct from incorrect code, one bug
 at a time was introduced in `coordinator.go` or `worker.go` and the unit
-tests were run. Last run: 2026-11-29, on commit `4cb05e0` plus the two
-cleanup tests below, not on the merge 1 changes (worker ID, `task.addr`,
-`MR_COORDINATOR`).
+tests were run. The table is the basic-part run: 2026-11-29, on commit
+`4cb05e0` plus the two cleanup tests below, not on the merge 1 changes
+(worker ID, `task.addr`, `MR_COORDINATOR`). Later runs are summarized after
+it.
 
 | Mutant | Caught by |
 |---|---|
@@ -137,9 +138,14 @@ atomicity mutants survived, since the existing failure tests fail before
 any temporary file is created. They make the task fail later by turning
 the final file name into a directory, so that the rename fails.
 
-One mutant still survives on purpose: `reportTask` sending `Attempt = 0`.
-No unit test covers the worker loop, and no decision uses `Attempt` yet;
-a test belongs with the first code that reads it (2.1/2.2).
+Later runs, on the new code of each advanced part:
+- **2.1, merge 2** (fetch and fetch-failure recovery): 11 of 12 mutants
+  killed; the survivor is equivalent (it does not change behaviour).
+- **2.3, speculation rule**: every mutant killed, after four tests were
+  added.
+- **2.2, state persistence**: no `persist` in `RequestTask`, no `persist`
+  in `ReportTask`, `Addr` not restored, and the state file removed too
+  early: all killed by unit tests.
 
 ## Restart tests (`test-mr-restart.sh`, 2.2)
 
@@ -154,6 +160,8 @@ and that the state file is removed at the end.
 ```bash
 (cd src/main && bash test-mr-restart.sh)
 ```
+
+Last run: 2026-12-01, 5 of 5 passed.
 
 ## End-to-end tests (`test-mr.sh`)
 
@@ -174,12 +182,13 @@ crashes. The test names are those printed by the script.
 | early exit | PASS |
 | crash | PASS |
 
-Last run: 2026-12-01, on merge 3 of 2.1 (output upload),
-`bash test-mr-many.sh 5`: all 5 trials passed. Crash test durations: 43,
-33, 52, 80 and 44 s (maximum 80 s, under the script's 120 s limit). On merge
-2 the durations were 32 to 54 s, and on commit `4cb05e0` 35 to 52 s. Without
-the local fallback of merge 2 the crash test took 89 to 141 s and failed
-once on the 120 s limit.
+Last run: 2026-12-01, on `Lab02-advanced` with everything merged (2.1,
+2.2, 2.3), `bash test-mr-many.sh 10`: all 10 trials passed.
+
+History of the crash test duration (limit 120 s): 35 to 52 s on commit
+`4cb05e0`; 89 to 141 s, with one failure on the limit, before the local
+fallback of merge 2, and 32 to 54 s with it; 33 to 80 s after the output
+upload (merge 3).
 
 The crash test depends on random crashes, so a single pass does not
 prove the implementation always passes. The lab grades with
@@ -189,4 +198,4 @@ prove the implementation always passes. The lab grades with
 (cd src/main && bash test-mr-many.sh 10)
 ```
 
-Not run yet.
+See "Last run" above.

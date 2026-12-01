@@ -101,8 +101,6 @@ type Coordinator struct {
 	finished  bool      // Done() returned true: the state file is removed and not written again
 }
 
-// Your code here -- RPC handlers for the worker to call.
-
 // RequestTask is called by a worker that wants work. It hands out a map task
 // while the map phase lasts, then a reduce task, and finally ExitTask. When
 // every task of the current phase is already taken, it answers WaitTask.
