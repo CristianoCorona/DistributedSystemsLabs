@@ -18,6 +18,11 @@
 RACE=-race
 
 OUTAGE=2         # seconds the coordinator stays down, at least
+
+# workers log "coordinator unreachable (...), retrying for up to 30s" only
+# with MR_VERBOSE=1; the outage check below looks for "retrying".
+export MR_VERBOSE=1
+unset MR_COORDINATOR # the UNIX socket, as in test-mr.sh
 LIMIT=120        # seconds after which any process is killed (a hang)
 
 # everything runs in its own directory, as in test-mr.sh.
