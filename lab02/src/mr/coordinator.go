@@ -67,7 +67,7 @@ type run struct {
 // workerInfo is what the coordinator knows about one worker, by WorkerID.
 type workerInfo struct {
 	addr   string // file server address, as last sent in RequestTask
-	resets int    // how many times its done maps were reset (always 0 for now)
+	resets int    // how many times its done maps were reset (ReportFetchFailure)
 }
 
 // durations summarises how long the completed tasks of one type took, from

@@ -1,8 +1,11 @@
 # Lab 2 — MapReduce
 
 A MapReduce system in Go: one coordinator hands out map and reduce tasks
-over RPC, and one or more workers run them, re-assigning tasks whose
-worker does not finish within 10 seconds.
+over RPC, and one or more workers run them. A task is re-assigned when its
+worker stays silent for 10 seconds. The advanced parts are implemented too:
+coordinator and workers on separate machines with worker-failure recovery
+(2.1), coordinator restart from saved state (2.2), and speculative
+execution of slow tasks (2.3).
 
 Based on the MIT 6.5840 (2023) lab skeleton. Our code lives in
 `src/mr/` (`coordinator.go`, `worker.go`, `rpc.go`); the files in
@@ -123,14 +126,23 @@ Test strategy, covered properties and mutation check:
 | Requirement | Status | Verified by |
 |---|---|---|
 | Map tasks before reduce tasks; reduce tasks wait for all maps | done | unit tests |
-| Re-assign a task not completed within 10 s | done | unit tests, `test-mr.sh` crash test |
+| Re-assign a task whose worker is silent for 10 s | done | unit tests, `test-mr.sh` crash test |
 | Each task runs once when no worker fails | done | unit tests, `test-mr.sh` job count test |
 | Map and reduce tasks run in parallel | done | `test-mr.sh` parallelism tests |
 | Worker: map tasks, `mr-X-Y` intermediate files | done | unit tests |
 | Worker: reduce tasks, `mr-out-X` output in `%v %v` format | done | unit tests, `test-mr.sh` wc and indexer tests |
 | Atomic output (temp file + rename) | done | unit tests |
 | Workers exit when the job is done | done (`ExitTask`; an unreachable coordinator is retried for 30 s before the worker gives up) | unit tests (coordinator side), `test-mr.sh` early exit test |
-| `test-mr.sh` passes | done (three full runs, 2026-11-29) | see `docs/testing.md` |
+| `test-mr.sh` passes | done (`test-mr-many.sh 5`: 5 of 5, 2026-12-01) | see `docs/testing.md` |
+| 2.1: coordinator and workers on separate machines, over RPC (TCP with `MR_COORDINATOR`) | done | TCP runs on one machine; AWS run by hand |
+| 2.1: intermediate files stay on their worker; reducers fetch them over RPC | done | unit tests, `test-mr.sh`, TCP runs with separate `MR_DATA_DIR`s |
+| 2.1: final `mr-out-X` files are sent to the coordinator | done | unit tests, TCP run (all output in the coordinator's directory) |
+| 2.1: a worker that dies after its maps: the lost maps are re-executed | done | unit tests, `test-mr.sh` crash test, TCP run with `kill -9`, AWS run with a killed worker |
+| 2.2: workers survive a coordinator outage (retry for 30 s) and exit only on `ExitTask` | done | unit tests, TCP run with `kill -9`, `test-mr-restart.sh` |
+| 2.2: a restarted coordinator continues the job from its saved state | done | unit tests, `test-mr-restart.sh` (5 of 5) |
+| 2.3: workers report their progress periodically (every second) | done | unit tests, TCP run counted with `strace` |
+| 2.3: the coordinator copies slow tasks onto idle workers (backup attempts, LATE) | done | unit tests, `MR_SLOW` demo (14 s with speculation, 44 s without) |
+| 2.3: no task runs more than once when no worker is slow or fails | done | unit tests, `test-mr.sh` job count test with speculation on |
 
 ## Known limitations
 

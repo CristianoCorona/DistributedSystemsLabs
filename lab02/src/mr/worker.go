@@ -183,11 +183,10 @@ func Worker(mapf func(string, string) []KeyValue,
 			return
 
 		default:
-			// NoTask or an unknown value: should not happen. Wait, then retry.
+			// An unknown value: should not happen. Wait, then retry.
 			time.Sleep(waitInterval)
 		}
 	}
-	// CallExample() was here
 }
 
 // newWorkerID returns an ID for this worker process: hostname-pid-random.
@@ -652,8 +651,6 @@ func fetchIntermediate(addr string, x, y int) ([]byte, error) {
 	}
 	return reply.Data, nil
 }
-
-// CallExample removed
 
 // giveUp logs why the worker stops: the coordinator stayed unreachable for
 // coordinatorWait. It is not "the job is done", which only ExitTask says.

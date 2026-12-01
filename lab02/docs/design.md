@@ -1,4 +1,4 @@
-# Design notes — basic part
+# Design notes
 
 This file explains *why* the code is the way it is. The code comments
 explain *what* each piece does; this file is not repeated there.
@@ -8,10 +8,24 @@ explain *what* each piece does; this file is not repeated there.
 Every map and reduce task is in one of three states:
 
 ```
-idle ──assigned──▶ inProgress ──report──▶ done
-  ▲                    │
-  └──── older than 10 s (re-assigned) ────┘
+          assigned                     first report
+  idle ─────────────▶ inProgress ─────────────────────▶ done
+   ▲ ▲                  │   ↺ no report for 10 s:        │
+   │ │                  │     re-assigned (new attempt)  │
+   │ └──────────────────┘                                │
+   │   fetch failure (reduce: its last attempt dropped)  │
+   └─────────────────────────────────────────────────────┘
+       fetch failure at the holder (map: its output is lost)
 ```
+
+- A task in progress whose attempts have not reported for 10 s is
+  re-assigned: it stays in progress, with a new attempt number. Workers
+  report progress every second while a task runs, so only a silent worker
+  times out (2.3).
+- A reduce attempt that cannot fetch its input is dropped. If it was the
+  task's only attempt, the task goes back to idle (2.1).
+- A done map goes back to idle when a reducer cannot fetch its output from
+  the worker that holds it (2.1).
 
 Reduce tasks are only assigned once every map task is `done`,
 because each reduce task reads the output of all map tasks.
@@ -352,9 +366,9 @@ reset. Without it nothing extra is printed, except the second-reset error.
 | Shared state | one `sync.Mutex` for the whole coordinator, `Done` included | all operations are short; no waiting while holding the lock |
 | Zero value of `TaskType` | `WaitTask` | net/rpc replies start zeroed: an unset reply must mean "wait", not "run map task 0" |
 | Duplicate or late reports | the first report completes the task, whatever its attempt number; later ones are ignored | map and reduce are deterministic and output is renamed atomically, so every attempt produces the same bytes |
-| Attempt number | sent and reported, unused in decisions | costs nothing now; needed in the advanced parts to know which attempt's output to use |
+| Attempt number | sent with every task and in every report | it tells apart the attempts of a task: stale progress reports and fetch failures are recognised by it, a backup has its own (2.3), and it is persisted, so numbers stay unique across restarts (2.2) |
 | Progress counters | `mapsDone`, `reducesDone` | O(1) `Done` and phase checks; invariant: incremented exactly once per task, guarded by the `done` check |
-| Testability | the clock is a field (`c.now`, `time.Now` in production) and `pickTask(tasks, now, worker)` takes the time as a parameter; `newCoordinator` builds the state without starting the RPC server | unit tests can simulate 10 s passing without sleeping, and create many coordinators in one process |
+| Testability | the clock is a field (`c.now`, `time.Now` in production) and `pickTask(tasks, stats, now, worker)` takes the time as a parameter; `newCoordinator` builds the state without starting the RPC server | unit tests can simulate 10 s passing without sleeping, and create many coordinators in one process |
 
 ## Worker: map side
 
@@ -374,13 +388,16 @@ reset. Without it nothing extra is printed, except the second-reset error.
   Lazy timeout detection depends on it.
 - A worker reports a task only after the last output file is renamed.
 
-## What changes in the advanced parts
+## Advanced parts
 
-- **2.1** — a `done` map task can go back to `idle` when the worker
-  holding its output dies; the coordinator must record where each map
-  output lives.
-- **2.2** — the coordinator state is persisted; `TaskType` and task
-  states are `iota` constants, so their order must not change once
-  persisted as numbers.
-- **2.3** — the fixed 10 s timeout becomes a decision based on progress
-  reported by the workers.
+Where each part is described above:
+
+- **2.1, distribution and worker failures:**
+  [Fetching and worker failures](#fetching-and-worker-failures) and
+  [Transport](#transport).
+- **2.2, coordinator failure:**
+  [Coordinator failure (2.2)](#coordinator-failure-22). `TaskType` and the
+  task states are `iota` constants, saved as numbers in the state file, so
+  their order must not change.
+- **2.3, stragglers:** [Progress reports (2.3)](#progress-reports-23) and
+  [Speculative execution (2.3)](#speculative-execution-23).
