@@ -14,6 +14,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"syscall"
@@ -36,6 +37,24 @@ func (a ByKey) Less(i, j int) bool { return a[i].Key < a[j].Key }
 
 // How long a worker should sleep after a WaitTask before asking again
 const waitInterval = 500 * time.Millisecond
+
+// coordinatorWait: how long a worker keeps retrying a call to a coordinator
+// it cannot reach before giving up (2.2). An unreachable coordinator may be
+// restarting, so it no longer means "the job is done": the worker exits
+// normally only on ExitTask. A variable, so tests can shorten it.
+var coordinatorWait = 30 * time.Second
+
+// retryInterval: how long a worker waits between two tries of a call to an
+// unreachable coordinator.
+const retryInterval = 500 * time.Millisecond
+
+// errUnreachable is returned by callRetry when the coordinator could not be
+// reached for coordinatorWait.
+var errUnreachable = errors.New("coordinator unreachable")
+
+// logRetries: log when the coordinator becomes unreachable and reachable
+// again; set from MR_VERBOSE by Worker.
+var logRetries bool
 
 // progressInterval: how often a worker reports the progress of its current
 // task to the coordinator (2.3). A variable, so tests can shorten it.
@@ -79,6 +98,7 @@ func Worker(mapf func(string, string) []KeyValue,
 	// MR_VERBOSE=1: log local fallbacks, as the coordinator logs resets.
 	verbose := os.Getenv("MR_VERBOSE") == "1"
 	slow := slowdown() // MR_SLOW: make this worker a straggler, to demonstrate speculation (2.3)
+	logRetries = verbose
 
 	// The file server always runs, also in basic mode, so test-mr.sh uses the
 	// same fetch path as a multi-machine run.
@@ -98,8 +118,9 @@ func Worker(mapf func(string, string) []KeyValue,
 		args := RequestTaskArgs{WorkerID: workerID, Addr: addr}
 		reply := RequestTaskReply{}
 
-		if !call("Coordinator.RequestTask", &args, &reply) {
-			return // if coordinator unreachable, assume job is finished and return
+		if err := callRetry("Coordinator.RequestTask", &args, &reply); err != nil {
+			giveUp() // unreachable for coordinatorWait: not "job done", which only ExitTask says
+			return
 		}
 
 		switch reply.Type {
@@ -116,7 +137,10 @@ func Worker(mapf func(string, string) []KeyValue,
 			if verbose {
 				log.Printf("map task %d finished", reply.TaskID)
 			}
-			reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt, nil)
+			if err := reportTask(workerID, addr, MapTask, reply.TaskID, reply.Attempt, nil); errors.Is(err, errUnreachable) {
+				giveUp()
+				return
+			}
 
 		case ReduceTask:
 			fetch := func(x, y int) ([]byte, error) { return fetchOrLocal(reply.MapAddrs, x, y, dir, verbose) }
@@ -128,7 +152,10 @@ func Worker(mapf func(string, string) []KeyValue,
 				var fe *fetchError
 				if errors.As(err, &fe) {
 					// Tell the coordinator, then drop the task without reporting it.
-					reportFetchFailure(workerID, reply.TaskID, reply.Attempt, fe.mapID, fe.addr)
+					if err := reportFetchFailure(workerID, reply.TaskID, reply.Attempt, fe.mapID, fe.addr); errors.Is(err, errUnreachable) {
+						giveUp()
+						return
+					}
 				}
 				continue
 			}
@@ -142,7 +169,10 @@ func Worker(mapf func(string, string) []KeyValue,
 			if verbose {
 				log.Printf("reduce task %d finished", reply.TaskID)
 			}
-			reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt, output)
+			if err := reportTask(workerID, addr, ReduceTask, reply.TaskID, reply.Attempt, output); errors.Is(err, errUnreachable) {
+				giveUp()
+				return
+			}
 
 		case WaitTask:
 			// Nothing to do yet (for example, the last map tasks are still
@@ -153,11 +183,10 @@ func Worker(mapf func(string, string) []KeyValue,
 			return
 
 		default:
-			// NoTask or an unknown value: should not happen. Wait, then retry.
+			// An unknown value: should not happen. Wait, then retry.
 			time.Sleep(waitInterval)
 		}
 	}
-	// CallExample() was here
 }
 
 // newWorkerID returns an ID for this worker process: hostname-pid-random.
@@ -358,13 +387,18 @@ func decodeIntermediate(r io.Reader, name string) ([]KeyValue, error) {
 // reportTask tells the coordinator that a task is finished, which worker
 // finished it, and where that worker serves its files (addr). For a reduce
 // task, output is the contents of mr-out-Y, which the coordinator stores (nil
-// for a map task). If the call fails, the coordinator has probably exited, or
-// could not store the output; the next RequestTask will notice the first, and
-// the task's timeout handles the second.
-func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt int, output []byte) {
+// for a map task). The report is retried while the coordinator is
+// unreachable, because a lost report would lose finished work; reports are
+// idempotent (the first one wins). An error from the coordinator itself (it
+// could not store the output) is logged, and the task is left to the timeout.
+// The returned error is errUnreachable if the coordinator stayed unreachable.
+func reportTask(workerID, addr string, taskType TaskType, taskID int, attempt int, output []byte) error {
 	args := ReportTaskArgs{WorkerID: workerID, Addr: addr, Type: taskType, TaskID: taskID, Attempt: attempt, Output: output}
-	reply := ReportTaskReply{}
-	call("Coordinator.ReportTask", &args, &reply)
+	err := callRetry("Coordinator.ReportTask", &args, &ReportTaskReply{})
+	if err != nil && !errors.Is(err, errUnreachable) {
+		log.Printf("worker: report of %v %d refused: %v (left to the timeout)", taskType, taskID, err)
+	}
+	return err
 }
 
 // slowdown returns how long MR_SLOW (a duration such as "20s") asks this
@@ -410,10 +444,11 @@ func progressArgs(workerID string, reply RequestTaskReply) ReportProgressArgs {
 	return ReportProgressArgs{WorkerID: workerID, Type: reply.Type, TaskID: reply.TaskID, Attempt: reply.Attempt}
 }
 
-// sendProgress sends one progress report to the coordinator. A failed call is
-// ignored: the next one comes a progressInterval later.
+// sendProgress sends one progress report to the coordinator. It is tried
+// once: a failed call is ignored, because the next one comes a
+// progressInterval later.
 func sendProgress(args ReportProgressArgs) {
-	call("Coordinator.ReportTaskProgress", &args, &ReportProgressReply{})
+	callOnce("Coordinator.ReportTaskProgress", &args, &ReportProgressReply{})
 }
 
 // progressReporter sends the progress of one running task to the coordinator
@@ -465,11 +500,17 @@ func (p *progressReporter) stop() {
 }
 
 // reportFetchFailure tells the coordinator that attempt attempt of reduce
-// task reduceID could not fetch map mapID from addr. Like reportTask, a failed
-// call is ignored.
-func reportFetchFailure(workerID string, reduceID, attempt, mapID int, addr string) {
+// task reduceID could not fetch map mapID from addr. Like reportTask, it is
+// retried while the coordinator is unreachable, and an error from the
+// coordinator itself is logged; it returns errUnreachable if the coordinator
+// stayed unreachable.
+func reportFetchFailure(workerID string, reduceID, attempt, mapID int, addr string) error {
 	args := ReportFetchFailureArgs{WorkerID: workerID, ReduceID: reduceID, Attempt: attempt, MapID: mapID, Addr: addr}
-	call("Coordinator.ReportFetchFailure", &args, &ReportFetchFailureReply{})
+	err := callRetry("Coordinator.ReportFetchFailure", &args, &ReportFetchFailureReply{})
+	if err != nil && !errors.Is(err, errUnreachable) {
+		log.Printf("worker: fetch failure report refused: %v", err)
+	}
+	return err
 }
 
 // fileServer serves this worker's intermediate files to reducers.
@@ -611,27 +652,64 @@ func fetchIntermediate(addr string, x, y int) ([]byte, error) {
 	return reply.Data, nil
 }
 
-// CallExample removed
+// giveUp logs why the worker stops: the coordinator stayed unreachable for
+// coordinatorWait. It is not "the job is done", which only ExitTask says.
+func giveUp() {
+	log.Printf("worker: coordinator unreachable for %d s, giving up", int(coordinatorWait/time.Second))
+}
 
-// send an RPC request to the coordinator, wait for the response.
-// usually returns true.
-// returns false if something goes wrong.
-// The coordinator's address comes from coordinatorAddr(): TCP if
+// callRetry sends an RPC request to the coordinator and waits for the
+// response, retrying while the coordinator cannot be reached (a failed dial,
+// or a connection reset or closed in the middle of the call): every
+// retryInterval, until coordinatorWait has passed since the first failure.
+// Then it returns an error wrapping errUnreachable. The coordinator may be
+// restarting (2.2), so an unreachable coordinator is not the end of the job.
+// An error returned by the handler itself (rpc.ServerError) is returned at
+// once: retrying would get the same answer. reply is set to its zero value
+// before every try, because net/rpc may leave fields of an earlier reply.
+func callRetry(rpcname string, args interface{}, reply interface{}) error {
+	var firstFailure time.Time
+	for {
+		zero(reply)
+		err := callOnce(rpcname, args, reply)
+		if err == nil {
+			if !firstFailure.IsZero() && logRetries {
+				log.Printf("worker: coordinator reachable again after %v", time.Since(firstFailure).Round(time.Millisecond))
+			}
+			return nil
+		}
+		var serverErr rpc.ServerError
+		if errors.As(err, &serverErr) {
+			return err // the coordinator answered: not a connection problem
+		}
+		if firstFailure.IsZero() {
+			firstFailure = time.Now()
+			if logRetries {
+				log.Printf("worker: coordinator unreachable (%v), retrying for up to %v", err, coordinatorWait)
+			}
+		}
+		if time.Since(firstFailure) >= coordinatorWait {
+			return fmt.Errorf("%w for %v: %v", errUnreachable, coordinatorWait, err)
+		}
+		time.Sleep(retryInterval)
+	}
+}
+
+// zero sets the value reply points to to its zero value.
+func zero(reply interface{}) {
+	v := reflect.ValueOf(reply).Elem()
+	v.Set(reflect.Zero(v.Type()))
+}
+
+// callOnce sends one RPC request to the coordinator and waits for the
+// response. The coordinator's address comes from coordinatorAddr(): TCP if
 // MR_COORDINATOR is set, else the UNIX socket.
-func call(rpcname string, args interface{}, reply interface{}) bool {
+func callOnce(rpcname string, args interface{}, reply interface{}) error {
 	network, address := coordinatorAddr()
 	c, err := rpc.DialHTTP(network, address)
 	if err != nil {
-		// The coordinator is gone, so return false instead of log.Fatal, so the worker can exit normally.
-		return false
+		return err
 	}
 	defer c.Close()
-
-	err = c.Call(rpcname, args, reply)
-	if err == nil {
-		return true
-	}
-
-	fmt.Println(err)
-	return false
+	return c.Call(rpcname, args, reply)
 }

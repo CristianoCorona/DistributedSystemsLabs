@@ -59,6 +59,15 @@ From `lab02/`:
 | A fetch-failure reset clears a map's backup; a reduce whose backup fails keeps its original attempt | `TestFetchFailureResetClearsBackup` |
 | `MR_SPECULATE=0` gives no copies | `TestSpeculateOff` |
 | No copy before any task of that type has completed | `TestNoCopyBeforeAnyCompletion` |
+| `Done()` is true only after the job has been done for the exit grace, and workers asking meanwhile get `ExitTask` | `TestDoneWaitsForGrace` |
+| A completion for a task the coordinator never handed out is accepted, whatever the attempt (map and reduce) | `TestReportForUnassignedTask` |
+| The saved state, loaded after a restart, gives the same states, attempt counters, runs and addresses; restored runs start at the restart | `TestStateRoundTrip` |
+| When `RequestTask` or `ReportTask` returns, the file already shows the change; a progress report and a duplicate report do not rewrite it | `TestPersistBeforeReply` |
+| A state file of another job (`NReduce`, input names, version) or a corrupt one gives a fresh start | `TestStateMismatchStartsFresh` |
+| After a restart, a silent task is reissued above the saved attempt counter; a task whose saved worker reports is kept | `TestRestoredTasksContinue` |
+| A restored map address is reset by a fetch failure naming it, and the reset is saved | `TestRestoredAddrIsResetByFetchFailure` |
+| Restored runs and attempt-0 reports do not feed the duration statistics; new runs do | `TestRestoredRunsNoDurations` |
+| The state file stays during the exit grace (a restart then finds the job done) and is removed when `Done()` returns true, for good | `TestDoneRemovesStateAfterGrace` |
 | When twice the mean is the largest term (completed 8 and 9 s), it is the threshold: no copy at 12 s, a copy at 18 s | `TestThresholdTwiceMean` |
 | When the longest completed is the largest term (completed 1, 1, 1 and 12 s), it is the threshold: no copy at 9 s, a copy at 13 s | `TestThresholdLongest` |
 | A fetch failure of a reduce's original attempt promotes the backup to current; the old original's reports are stale | `TestFetchFailureOfOriginalPromotesBackup` |
@@ -81,6 +90,10 @@ From `lab02/`:
 | Map progress is 0.5 when `mapf` returns and ends at 1; reduce progress goes through its thirds and ends at 1; neither goes back | `TestTaskProgressStages` |
 | `MR_SLOW` is parsed as a duration; unset, invalid or negative means no slowdown | `TestSlowdown` |
 | The `MR_SLOW` wrapper passes every progress value on and sleeps once, when the stage is first reached | `TestSlowAt` |
+| A call reaches a coordinator that appears a few hundred milliseconds after the first try | `TestCallRetryWaitsForCoordinator` |
+| A call gives up with `errUnreachable` after `coordinatorWait` | `TestCallRetryGivesUp` |
+| An error returned by the handler is not retried | `TestCallRetryHandlerError` |
+| The reply is zeroed before the call, so fields the handler does not set are not stale | `TestCallRetryZeroesReply` |
 | A re-executed map task replaces the files of an earlier attempt | `TestDoMapReplacesEarlierAttempt` |
 | Reduce groups values by key: one `key value` line per key, each key in one file, correct counts | `TestDoReduceGroupsAndCounts` |
 | A reduce task with a missing input fails and writes nothing | `TestDoReduceMissingIntermediate` |
@@ -127,6 +140,20 @@ the final file name into a directory, so that the rename fails.
 One mutant still survives on purpose: `reportTask` sending `Attempt = 0`.
 No unit test covers the worker loop, and no decision uses `Attempt` yet;
 a test belongs with the first code that reads it (2.1/2.2).
+
+## Restart tests (`test-mr-restart.sh`, 2.2)
+
+Written by Joon for 2.2 and adapted to our worker logs. It kills the
+coordinator with `kill -9` in three jobs (wc in the map phase, wc in the
+reduce phase, jobcount in the map phase), checks that no worker exits
+during the outage, restarts the coordinator with the same command, and
+checks that it continues from the saved state, that the output is correct,
+that no map runs twice (jobcount), that every worker exits with status 0,
+and that the state file is removed at the end.
+
+```bash
+(cd src/main && bash test-mr-restart.sh)
+```
 
 ## End-to-end tests (`test-mr.sh`)
 

@@ -25,6 +25,13 @@ const taskTimeout = 10 * time.Second
 // (RPC and -race overhead included) and stays under the 10 s timeout.
 const minSpeculateAfter = 7 * time.Second
 
+// exitGrace: Done() returns true only after the job has been done for this
+// long (2.2). main/mrcoordinator.go exits about 1 s after Done() returns true,
+// and a worker that cannot reach the coordinator no longer assumes the job is
+// done: it retries for coordinatorWait. The grace lets idle workers, which
+// ask for work every 500 ms, receive ExitTask first.
+const exitGrace = 2 * time.Second
+
 // life cycle of one map or reduce task.
 type taskState int
 
@@ -54,12 +61,13 @@ type run struct {
 	startTime      time.Time // when the attempt was handed out
 	lastReportTime time.Time // when the worker last reported progress
 	progress       float64   // 0.0 to 1.0, as reported by the worker
+	restored       bool      // reloaded after a restart (2.2): startTime is the restart, not the real start
 }
 
 // workerInfo is what the coordinator knows about one worker, by WorkerID.
 type workerInfo struct {
 	addr   string // file server address, as last sent in RequestTask
-	resets int    // how many times its done maps were reset (always 0 for now)
+	resets int    // how many times its done maps were reset (ReportFetchFailure)
 }
 
 // durations summarises how long the completed tasks of one type took, from
@@ -87,6 +95,10 @@ type Coordinator struct {
 	speculativeCap  int       // how many backups may run at the same time, over both phases
 	mapDurations    durations // completed map tasks, for the speculation rule
 	reduceDurations durations // completed reduce tasks, for the speculation rule
+
+	doneSince time.Time // when Done() first saw the job done; zero until then (2.2)
+	statePath string    // the state file (2.2); "" turns persistence off (unit tests)
+	finished  bool      // Done() returned true: the state file is removed and not written again
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -127,6 +139,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 		reply.Content = c.mapTasks[id].content // already in memory: no disk I/O under c.mu
 		reply.Attempt = c.mapTasks[id].attempt
 		c.logAssign(MapTask, id, reply.Attempt, args.WorkerID, why)
+		c.persist() // the attempt counter moved: on disk before the worker sees it
 
 	case c.reducesDone < len(c.reduceTasks): // reduce phase: only reached once every map is done
 		id, why := c.pickTask(c.reduceTasks, &c.reduceDurations, now, args.WorkerID)
@@ -143,6 +156,7 @@ func (c *Coordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply
 			reply.MapAddrs[x] = c.mapTasks[x].addr
 		}
 		c.logAssign(ReduceTask, id, reply.Attempt, args.WorkerID, why)
+		c.persist() // the attempt counter moved: on disk before the worker sees it
 
 	default: // every task is done (already caught by jobDone)
 		reply.Type = ExitTask
@@ -261,6 +275,9 @@ func (t *task) lastHeard() time.Time {
 // runOf returns the attempt of t numbered attempt: the current one or the
 // backup, or nil for an attempt that was replaced (a stale one).
 func (t *task) runOf(attempt int) *run {
+	if attempt < 1 {
+		return nil // attempts start at 1: 0 is a task never handed out
+	}
 	if t.backup != nil && t.backup.attempt == attempt {
 		return t.backup
 	}
@@ -273,9 +290,10 @@ func (t *task) runOf(attempt int) *run {
 // finish is called when task t is reported done by attempt attempt (the
 // first report wins). It adds that attempt's duration to stats and drops the
 // backup. A report from a replaced attempt is not timed: its start is no
-// longer known.
+// longer known; nor is a run restored after a restart (2.2), whose start is
+// the restart.
 func finish(t *task, stats *durations, attempt int, now time.Time) {
-	if r := t.runOf(attempt); r != nil {
+	if r := t.runOf(attempt); r != nil && !r.restored { // a restored run's start is the restart
 		d := now.Sub(r.startTime)
 		stats.count++
 		stats.sum += d
@@ -323,6 +341,7 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, reply *ReportTaskReply) e
 			c.mapTasks[args.TaskID].addr = args.Addr // the reporter has the files
 			c.mapsDone++
 			finish(&c.mapTasks[args.TaskID], &c.mapDurations, args.Attempt, c.now())
+			c.persist() // the first report only: duplicates change nothing
 		}
 	}
 	return nil
@@ -356,6 +375,7 @@ func (c *Coordinator) reportReduce(args *ReportTaskArgs) error {
 		c.reduceTasks[args.TaskID].state = done
 		c.reducesDone++
 		finish(&c.reduceTasks[args.TaskID], &c.reduceDurations, args.Attempt, c.now())
+		c.persist() // after mr-out-Y is stored, before the reply
 	}
 	return nil
 }
@@ -408,6 +428,9 @@ func (c *Coordinator) ReportFetchFailure(args *ReportFetchFailureArgs, reply *Re
 	if r.state == done || r.runOf(args.Attempt) == nil {
 		return nil // stale: that attempt was already replaced, or the task finished
 	}
+	// From here the report changes the state (the reduce task, and maybe the
+	// maps): it is saved before the reply, whichever way the handler returns.
+	defer c.persist()
 	// The reducer dropped its attempt. If the task has a second attempt
 	// running (a backup, 2.3), that one goes on; otherwise the task can be
 	// handed out right away.
@@ -513,10 +536,30 @@ func (c *Coordinator) server() {
 
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
+// It returns true only once the job has been done for exitGrace, measured
+// from the first call that saw it done, so idle workers get ExitTask before
+// the coordinator exits (2.2).
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.jobDone()
+	if !c.jobDone() {
+		c.doneSince = time.Time{}
+		return false
+	}
+	now := c.now()
+	if c.doneSince.IsZero() {
+		c.doneSince = now // the grace starts now
+	}
+	if now.Sub(c.doneSince) < exitGrace {
+		return false
+	}
+	// Remove the state file now, not when the job was first done: a crash
+	// during the grace must restart into "all done", not start over.
+	if !c.finished {
+		c.finished = true
+		c.removeState()
+	}
+	return true
 }
 
 // jobDone reports whether the job is finished; the caller holds c.mu. The
@@ -574,6 +617,8 @@ func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	if err := loadInputs(c); err != nil {
 		log.Fatalf("coordinator: %v", err) // workers cannot read the inputs themselves
 	}
+	c.statePath = filepath.Join(c.outDir, stateFileName) // persistence on: off in unit tests
+	restoreState(c)                                      // a restarted coordinator continues the job (2.2)
 	c.server()
 	return c
 }

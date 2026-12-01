@@ -6,7 +6,6 @@ package mr
 // remember to capitalize all names.
 //
 
-//I like this format better lol
 import (
 	"os"
 	"strconv"
@@ -45,7 +44,7 @@ func (t TaskType) String() string {
 // knows who runs each attempt and where its map output can be fetched.
 type RequestTaskArgs struct {
 	WorkerID string // chosen by the worker at startup: hostname-pid-random
-	Addr     string // host:port of the worker's file server; empty until it has one
+	Addr     string // host:port of the worker's file server, where it serves its mr-X-Y files
 }
 
 type RequestTaskReply struct {
@@ -56,8 +55,8 @@ type RequestTaskReply struct {
 	NMap     int    // number of map tasks: how many mr-X-Y files a reduce task reads
 	Attempt  int    // how many times this task has been handed out starting at 1
 
-	// For 2.1, declared but not filled yet: map input is still read from disk
-	// and reducers still read local files.
+	// For 2.1: the worker gets its input and the intermediate files' locations
+	// from the coordinator, not from a shared disk.
 	Content  []byte   // map only: contents of FileName
 	MapAddrs []string // reduce only: MapAddrs[X] is the address that serves mr-X-Y
 }
@@ -68,7 +67,7 @@ type RequestTaskReply struct {
 // unique, because map task 3 and reduce task 3 are different tasks.
 type ReportTaskArgs struct {
 	WorkerID string // the reporting worker: for a map, it now holds the output
-	Addr     string // map only: where the reporter serves its files; empty until it has a file server
+	Addr     string // map only: where the reporter serves its files
 	Type     TaskType
 	TaskID   int
 	Attempt  int
@@ -78,11 +77,11 @@ type ReportTaskArgs struct {
 // ReportTaskReply is empty: the worker only needs to know the call succeeded.
 type ReportTaskReply struct{}
 
-//ReportFetchFailure: a reducer could not fetch a map's output (no handler yet)
+//ReportFetchFailure: a reducer could not fetch a map's output
 
 // ReportFetchFailureArgs says that attempt Attempt of reduce task ReduceID
 // could not fetch mr-MapID-ReduceID from the worker at Addr.
-// Rule for the handler (merge 2): a report with an empty Addr never resets
+// Rule: a report with an empty Addr never resets
 // map tasks, because a reset clears task.addr to "" and an empty address
 // must never match it.
 type ReportFetchFailureArgs struct {
@@ -96,7 +95,7 @@ type ReportFetchFailureArgs struct {
 // ReportFetchFailureReply is empty.
 type ReportFetchFailureReply struct{}
 
-//FetchIntermediate: a reducer asks a worker for one intermediate file (no server yet)
+//FetchIntermediate: a reducer asks a worker for one intermediate file
 
 // FetchIntermediateArgs names the file mr-MapID-ReduceID.
 type FetchIntermediateArgs struct {
