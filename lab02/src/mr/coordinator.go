@@ -25,6 +25,13 @@ const taskTimeout = 10 * time.Second
 // (RPC and -race overhead included) and stays under the 10 s timeout.
 const minSpeculateAfter = 7 * time.Second
 
+// exitGrace: Done() returns true only after the job has been done for this
+// long (2.2). main/mrcoordinator.go exits about 1 s after Done() returns true,
+// and a worker that cannot reach the coordinator no longer assumes the job is
+// done: it retries for coordinatorWait. The grace lets idle workers, which
+// ask for work every 500 ms, receive ExitTask first.
+const exitGrace = 2 * time.Second
+
 // life cycle of one map or reduce task.
 type taskState int
 
@@ -87,6 +94,8 @@ type Coordinator struct {
 	speculativeCap  int       // how many backups may run at the same time, over both phases
 	mapDurations    durations // completed map tasks, for the speculation rule
 	reduceDurations durations // completed reduce tasks, for the speculation rule
+
+	doneSince time.Time // when Done() first saw the job done; zero until then (2.2)
 }
 
 // Your code here -- RPC handlers for the worker to call.
@@ -513,10 +522,21 @@ func (c *Coordinator) server() {
 
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
+// It returns true only once the job has been done for exitGrace, measured
+// from the first call that saw it done, so idle workers get ExitTask before
+// the coordinator exits (2.2).
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.jobDone()
+	if !c.jobDone() {
+		c.doneSince = time.Time{}
+		return false
+	}
+	now := c.now()
+	if c.doneSince.IsZero() {
+		c.doneSince = now // the grace starts now
+	}
+	return now.Sub(c.doneSince) >= exitGrace
 }
 
 // jobDone reports whether the job is finished; the caller holds c.mu. The

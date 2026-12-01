@@ -193,6 +193,48 @@ counter can drift.
 **`MR_SPECULATE=0`** turns speculation off (read once by `newCoordinator`;
 default on). It exists to compare with the 10 s timeout alone.
 
+## Coordinator failure (2.2)
+
+An unreachable coordinator may be restarting, so it no longer means "the
+job is done". Part 2.2 has two steps: this one makes workers and the exit
+survive an outage; saving and restoring the coordinator's state comes in
+step (b). Until then, a restarted coordinator starts the job over.
+
+**One retrying call.** Every RPC the worker needs goes through
+`callRetry`: `RequestTask`, `ReportTask` and `ReportFetchFailure`.
+- A connection error (a failed dial, a connection reset or closed in the
+  middle of a call) is retried every 500 ms, until `coordinatorWait` (30 s)
+  has passed since the first failure.
+- An error returned by the handler itself (`rpc.ServerError`, for example
+  "could not store mr-out-Y") is returned at once: the coordinator
+  answered, and retrying would get the same answer.
+- The reply is zeroed before every try, because net/rpc leaves fields of
+  an earlier reply that the new one does not set.
+- Progress reports are not retried: the next one comes a second later.
+
+**The worker exits** normally only on `ExitTask`. If the coordinator
+stays unreachable for `coordinatorWait`, on any call, the worker logs
+`coordinator unreachable for 30 s, giving up` and exits. A report is
+retried rather than dropped: reports are idempotent (the first one wins),
+and a lost report would lose finished work. A report refused by the
+handler is logged, and the task is left to the timeout, as before. With
+`MR_VERBOSE=1` the worker logs when the coordinator becomes unreachable
+(`... retrying for up to 30s`) and when it is reachable again.
+
+**Reports for assignments the coordinator never made** are accepted
+(first report wins, whatever the attempt). A restarted coordinator
+receives them from workers of the previous one.
+
+**Exit grace.** `main/mrcoordinator.go` exits about 1 s after `Done()`
+returns true. A worker that misses `ExitTask` now waits up to 30 s before
+giving up, instead of exiting at once. So `Done()` returns true only once
+the job has been done for `exitGrace` (2 s), measured with `c.now` from the
+first call that saw it done. Idle workers ask for work every 500 ms, so
+they all get `ExitTask` before the coordinator exits. A worker still busy
+with a task that is no longer needed (for example the losing attempt of a
+speculative pair) finds no coordinator when it reports. It then retries
+for 30 s and gives up.
+
 ## Transport
 
 `coordinatorAddr()` in `rpc.go` decides where the coordinator listens and

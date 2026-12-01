@@ -11,11 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/rpc"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -588,5 +591,129 @@ func TestSlowAt(t *testing.T) {
 	}
 	if len(got) != 3 || got[0] != 0.2 || got[1] != 0.5 || got[2] != 0.7 {
 		t.Errorf("values passed on: %v, want [0.2 0.5 0.7]", got)
+	}
+}
+
+// fakeCoordinator serves Coordinator.RequestTask for the callRetry tests.
+type fakeCoordinator struct {
+	calls  int32 // number of RequestTask calls; atomic
+	refuse bool  // return an error from the handler
+	answer bool  // fill the reply with a map task; otherwise leave it empty
+}
+
+func (f *fakeCoordinator) RequestTask(args *RequestTaskArgs, reply *RequestTaskReply) error {
+	atomic.AddInt32(&f.calls, 1)
+	if f.refuse {
+		return errors.New("refused by the handler")
+	}
+	if f.answer {
+		reply.Type, reply.TaskID = MapTask, 4
+	}
+	return nil
+}
+
+// serveFake serves f over HTTP RPC on l, as the real coordinator does, until
+// l is closed.
+func serveFake(t *testing.T, l net.Listener, f *fakeCoordinator) {
+	t.Helper()
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("Coordinator", f); err != nil {
+		t.Fatal(err)
+	}
+	go http.Serve(l, srv) // rpc.Server answers the CONNECT that DialHTTP sends
+}
+
+// useCoordinatorAt points the worker's calls at addr (TCP) for this test.
+func useCoordinatorAt(t *testing.T, addr string) {
+	t.Setenv("MR_COORDINATOR", addr)
+}
+
+// TestCallRetryWaitsForCoordinator: a coordinator that appears a few hundred
+// milliseconds after the first try (as after a restart) is reached.
+func TestCallRetryWaitsForCoordinator(t *testing.T) {
+	addr := closedAddr(t)
+	useCoordinatorAt(t, addr)
+	f := &fakeCoordinator{answer: true}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Errorf("listen on %s: %v", addr, err)
+			return
+		}
+		t.Cleanup(func() { l.Close() })
+		serveFake(t, l, f)
+	}()
+
+	start := time.Now()
+	reply := RequestTaskReply{}
+	if err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &reply); err != nil {
+		t.Fatalf("callRetry: %v", err)
+	}
+	if d := time.Since(start); d < 300*time.Millisecond {
+		t.Errorf("returned after %v, before the coordinator existed", d)
+	}
+	if reply.Type != MapTask || reply.TaskID != 4 {
+		t.Errorf("reply %+v, want the fake's map task 4", reply)
+	}
+}
+
+// TestCallRetryGivesUp: a coordinator that never comes back makes callRetry
+// return errUnreachable after coordinatorWait.
+func TestCallRetryGivesUp(t *testing.T) {
+	defer func(old time.Duration) { coordinatorWait = old }(coordinatorWait)
+	coordinatorWait = 300 * time.Millisecond
+	useCoordinatorAt(t, closedAddr(t))
+
+	start := time.Now()
+	err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &RequestTaskReply{})
+	if !errors.Is(err, errUnreachable) {
+		t.Fatalf("got %v, want errUnreachable", err)
+	}
+	if d := time.Since(start); d < coordinatorWait || d > coordinatorWait+2*retryInterval {
+		t.Errorf("gave up after %v, want about %v", d, coordinatorWait)
+	}
+}
+
+// TestCallRetryHandlerError: an error returned by the handler is returned at
+// once, without retrying: the coordinator is there and answered.
+func TestCallRetryHandlerError(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	f := &fakeCoordinator{refuse: true}
+	serveFake(t, l, f)
+	useCoordinatorAt(t, l.Addr().String())
+
+	err = callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &RequestTaskReply{})
+	var serverErr rpc.ServerError
+	if !errors.As(err, &serverErr) || errors.Is(err, errUnreachable) {
+		t.Fatalf("got %v, want the handler's error", err)
+	}
+	if n := atomic.LoadInt32(&f.calls); n != 1 {
+		t.Errorf("the handler was called %d times, want 1 (no retry)", n)
+	}
+}
+
+// TestCallRetryZeroesReply: the reply is zeroed before the call, so fields
+// the handler leaves unset do not keep stale values (net/rpc does not clear
+// them).
+func TestCallRetryZeroesReply(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	serveFake(t, l, &fakeCoordinator{}) // answers with an empty reply: WaitTask
+	useCoordinatorAt(t, l.Addr().String())
+
+	reply := RequestTaskReply{Type: ReduceTask, TaskID: 7, MapAddrs: []string{"stale:1"}}
+	if err := callRetry("Coordinator.RequestTask", &RequestTaskArgs{}, &reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply.Type != WaitTask || reply.TaskID != 0 || reply.MapAddrs != nil {
+		t.Errorf("reply %+v, want the zero reply (WaitTask)", reply)
 	}
 }

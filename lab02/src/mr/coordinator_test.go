@@ -204,7 +204,7 @@ func TestFullJobSequence(t *testing.T) {
 	}
 
 	// Job finished.
-	if !c.Done() {
+	if !doneAfterGrace(c) {
 		t.Fatal("Done() is false after all tasks completed")
 	}
 	if r := request(t, c, t0); r.Type != ExitTask {
@@ -267,7 +267,7 @@ func TestConcurrentWorkersRunEachTaskOnce(t *testing.T) {
 	}
 	wg.Wait()
 
-	if !c.Done() {
+	if !doneAfterGrace(c) {
 		t.Fatal("all workers exited but Done() is false")
 	}
 	if len(runs) != nMap+nReduce {
@@ -610,7 +610,7 @@ func TestAllReducesDoneEndsJob(t *testing.T) {
 	}
 	report(t, c, ReduceTask, 0, 1) // the old attempt finishes anyway
 
-	if !c.Done() {
+	if !doneAfterGrace(c) {
 		t.Error("every reduce task is done, but Done() is false")
 	}
 	if r := request(t, c, late); r.Type != ExitTask {
@@ -1037,5 +1037,69 @@ func TestSpeculateOnByDefault(t *testing.T) {
 	t.Setenv("MR_SPECULATE", "")
 	if c := newCoordinator([]string{"a"}, 1); !c.speculate {
 		t.Fatal("MR_SPECULATE unset, but speculation is off")
+	}
+}
+
+// doneAfterGrace returns what Done() says once the exit grace has passed, as
+// main/mrcoordinator.go would see it: a first call starts the grace, a second
+// one comes exitGrace later. It leaves c on a fixed clock.
+func doneAfterGrace(c *Coordinator) bool {
+	start := c.now()
+	c.now = func() time.Time { return start }
+	c.Done()
+	c.now = func() time.Time { return start.Add(exitGrace) }
+	return c.Done()
+}
+
+// TestDoneWaitsForGrace: Done() returns true only once the job has been done
+// for exitGrace, so idle workers can still get ExitTask.
+func TestDoneWaitsForGrace(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	request(t, c, t0)
+	report(t, c, MapTask, 0, 1)
+	request(t, c, t0)
+	report(t, c, ReduceTask, 0, 1)
+
+	for _, tc := range []struct {
+		at   time.Time
+		want bool
+	}{
+		{t0, false}, // the job is done: the grace starts
+		{t0.Add(exitGrace - time.Millisecond), false}, // still within the grace
+		{t0.Add(exitGrace), true},                     // the grace is over
+	} {
+		c.now = func() time.Time { return tc.at }
+		if got := c.Done(); got != tc.want {
+			t.Errorf("Done() at %v after the end = %v, want %v", tc.at.Sub(t0), got, tc.want)
+		}
+	}
+	if r := request(t, c, t0.Add(exitGrace)); r.Type != ExitTask {
+		t.Errorf("a worker asking during the grace got %v, want ExitTask", r.Type)
+	}
+}
+
+// TestReportForUnassignedTask: a coordinator accepts the completion of a task
+// it never handed out, whatever the attempt (first report wins). A restarted
+// coordinator receives such reports from workers of the previous one (2.2).
+func TestReportForUnassignedTask(t *testing.T) {
+	c := newCoordinator([]string{"a"}, 1)
+	c.outDir = t.TempDir()
+
+	args := ReportTaskArgs{WorkerID: "old", Addr: "old:1", Type: MapTask, TaskID: 0, Attempt: 3}
+	if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
+		t.Fatal(err)
+	}
+	if m := c.mapTasks[0]; m.state != done || m.addr != "old:1" || c.mapsDone != 1 {
+		t.Fatalf("map 0 after an unassigned report: state %v, addr %q, mapsDone %d; want done, old:1, 1", m.state, m.addr, c.mapsDone)
+	}
+
+	if err := reduceReport(c, 0, "a 1\n"); err != nil { // reduce 0 was never handed out either
+		t.Fatal(err)
+	}
+	if c.reduceTasks[0].state != done || c.reducesDone != 1 {
+		t.Fatalf("reduce 0 after an unassigned report: state %v, reducesDone %d; want done, 1", c.reduceTasks[0].state, c.reducesDone)
+	}
+	if got := readOrEmpty(t, filepath.Join(c.outDir, "mr-out-0")); got != "a 1\n" {
+		t.Errorf("mr-out-0 = %q, want the reported output", got)
 	}
 }
