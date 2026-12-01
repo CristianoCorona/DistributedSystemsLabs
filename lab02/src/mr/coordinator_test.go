@@ -314,13 +314,13 @@ func TestAssignmentRecordsWorker(t *testing.T) {
 	c := newCoordinator([]string{"a"}, 1)
 
 	requestAs(t, c, t0, RequestTaskArgs{WorkerID: "w1"})
-	if got, want := c.mapTasks[0].current, (run{worker: "w1", startTime: t0, lastReportTime: t0}); got != want {
+	if got, want := c.mapTasks[0].current, (run{worker: "w1", attempt: 1, startTime: t0, lastReportTime: t0}); got != want {
 		t.Fatalf("after first assignment current = %+v, want %+v", got, want)
 	}
 
 	late := t0.Add(taskTimeout + time.Second)
 	requestAs(t, c, late, RequestTaskArgs{WorkerID: "w2"})
-	if got, want := c.mapTasks[0].current, (run{worker: "w2", startTime: late, lastReportTime: late}); got != want {
+	if got, want := c.mapTasks[0].current, (run{worker: "w2", attempt: 2, startTime: late, lastReportTime: late}); got != want {
 		t.Fatalf("after reassignment current = %+v, want %+v", got, want)
 	}
 }
@@ -751,5 +751,291 @@ func TestReportingTaskIsNotReassigned(t *testing.T) {
 	}
 	if r := requestAs(t, c, late, RequestTaskArgs{WorkerID: "w4"}); r.Type != WaitTask {
 		t.Fatalf("at 11 s: got %v %d, want WaitTask (map 0 reported 3 s ago)", r.Type, r.TaskID)
+	}
+}
+
+// sec returns t0 plus s seconds.
+func sec(s float64) time.Time {
+	return t0.Add(time.Duration(s * float64(time.Second)))
+}
+
+// completeMap runs map task id from start to end on worker w (an assignment
+// at start, a report at end), so the coordinator records a duration of
+// end - start. It fails the test if the assignment is not map id.
+func completeMap(t *testing.T, c *Coordinator, w string, id int, start, end time.Time) {
+	t.Helper()
+	r := requestAs(t, c, start, RequestTaskArgs{WorkerID: w})
+	if r.Type != MapTask || r.TaskID != id {
+		t.Fatalf("want map %d for %s, got %v %d", id, w, r.Type, r.TaskID)
+	}
+	c.now = func() time.Time { return end }
+	args := ReportTaskArgs{WorkerID: w, Type: MapTask, TaskID: id, Attempt: r.Attempt}
+	if err := c.ReportTask(&args, &ReportTaskReply{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// specCoordinator returns a coordinator with speculation on (whatever
+// MR_SPECULATE says), where maps 0..len(ds)-1 completed in ds seconds each,
+// and the remaining maps are running on worker "slow", started at t0.
+func specCoordinator(t *testing.T, nMaps int, ds []float64) *Coordinator {
+	t.Helper()
+	c := newCoordinator(make([]string, nMaps), 1)
+	c.speculate = true
+	for id := len(ds); id < nMaps; id++ { // the running maps go out first, to "slow"
+		c.mapTasks[id].state = inProgress
+		c.mapTasks[id].attempt = 1
+		c.mapTasks[id].current = run{worker: "slow", attempt: 1, startTime: t0, lastReportTime: t0}
+	}
+	for id, d := range ds {
+		completeMap(t, c, "fast", id, t0, sec(d))
+	}
+	return c
+}
+
+// TestNoCopyForNormalSpread: with completed maps of 2 to 5 s (the job count
+// test's spread), a map running for 6.5 s and still reporting gets no copy.
+func TestNoCopyForNormalSpread(t *testing.T) {
+	c := specCoordinator(t, 5, []float64{2, 3.5, 5, 4})
+	progressReport(t, c, sec(6), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 4, Attempt: 1})
+	if r := requestAs(t, c, sec(6.5), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("at 6.5 s: got %v %d, want WaitTask (no copy for normal variance)", r.Type, r.TaskID)
+	}
+}
+
+// TestNoCopyEarlyInJob: only short maps (about 2 s) have completed, so twice
+// their mean is about 4 s; the 7 s floor still protects a normal 5.5 s map.
+// At 7.5 s, still reporting, it gets a copy.
+func TestNoCopyEarlyInJob(t *testing.T) {
+	c := specCoordinator(t, 3, []float64{2, 2.1})
+	progressReport(t, c, sec(5), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 2, Attempt: 1})
+	if r := requestAs(t, c, sec(5.5), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("at 5.5 s: got %v %d, want WaitTask (under the 7 s floor)", r.Type, r.TaskID)
+	}
+	progressReport(t, c, sec(7), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 2, Attempt: 1})
+	if r := requestAs(t, c, sec(7.5), RequestTaskArgs{WorkerID: "idle"}); r.Type != MapTask || r.TaskID != 2 {
+		t.Fatalf("at 7.5 s: got %v %d, want a copy of map 2", r.Type, r.TaskID)
+	}
+}
+
+// TestCopyGoesToAnotherWorker: a task well past the threshold gets a backup,
+// never on the worker already running it. The backup leaves the original
+// attempt's worker, start and last report unchanged.
+func TestCopyGoesToAnotherWorker(t *testing.T) {
+	c := specCoordinator(t, 3, []float64{2, 3})
+	progressReport(t, c, sec(9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 2, Attempt: 1, Progress: 0.5})
+	before := c.mapTasks[2].current
+
+	if r := requestAs(t, c, sec(9.5), RequestTaskArgs{WorkerID: "slow"}); r.Type != WaitTask {
+		t.Fatalf("the worker running map 2 got %v %d, want WaitTask", r.Type, r.TaskID)
+	}
+	r := requestAs(t, c, sec(9.5), RequestTaskArgs{WorkerID: "idle"})
+	if r.Type != MapTask || r.TaskID != 2 || r.Attempt != 2 {
+		t.Fatalf("got %v %d attempt %d, want a copy of map 2 as attempt 2", r.Type, r.TaskID, r.Attempt)
+	}
+	m := c.mapTasks[2]
+	if m.current != before {
+		t.Errorf("the copy changed the original attempt: %+v, was %+v", m.current, before)
+	}
+	if m.backup == nil || m.backup.worker != "idle" || m.backup.attempt != 2 ||
+		!m.backup.startTime.Equal(sec(9.5)) || !m.backup.lastReportTime.Equal(sec(9.5)) {
+		t.Errorf("backup = %+v, want worker idle, attempt 2, started and last heard at 9.5 s", m.backup)
+	}
+}
+
+// TestCopyPicksLongestTimeLeft: among several candidates, the copy goes to
+// the one with the longest LATE estimate of time left.
+func TestCopyPicksLongestTimeLeft(t *testing.T) {
+	c := specCoordinator(t, 4, []float64{2})
+	// At 10 s: map 1 is at 0.9 (about 1 s left), map 2 at 0.2 (about 40 s
+	// left), map 3 at 0.5 (about 10 s left).
+	for id, p := range map[int]float64{1: 0.9, 2: 0.2, 3: 0.5} {
+		progressReport(t, c, sec(9.9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: id, Attempt: 1, Progress: p})
+	}
+	if r := requestAs(t, c, sec(10), RequestTaskArgs{WorkerID: "idle"}); r.TaskID != 2 {
+		t.Fatalf("copied map %d, want map 2 (longest time left)", r.TaskID)
+	}
+}
+
+// TestSpeculativeCap: at most two backups run at the same time.
+func TestSpeculativeCap(t *testing.T) {
+	c := specCoordinator(t, 4, []float64{2})
+	for id := 1; id < 4; id++ {
+		progressReport(t, c, sec(9.9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: id, Attempt: 1})
+	}
+	for _, w := range []string{"a", "b"} {
+		if r := requestAs(t, c, sec(10), RequestTaskArgs{WorkerID: w}); r.Type != MapTask {
+			t.Fatalf("%s: got %v, want a copy", w, r.Type)
+		}
+	}
+	if r := requestAs(t, c, sec(10), RequestTaskArgs{WorkerID: "c"}); r.Type != WaitTask {
+		t.Fatalf("third copy: got %v %d, want WaitTask (cap of 2)", r.Type, r.TaskID)
+	}
+	if n := c.backupsRunning(); n != 2 {
+		t.Errorf("backupsRunning = %d, want 2", n)
+	}
+}
+
+// TestBothAttemptsReport: progress reports from the original and from the
+// backup are both accepted; reports from other workers or attempts are not.
+// The task is late only when both attempts have been silent for 10 s.
+func TestBothAttemptsReport(t *testing.T) {
+	c := specCoordinator(t, 2, []float64{2})
+	progressReport(t, c, sec(8), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 1, Attempt: 1})
+	requestAs(t, c, sec(8), RequestTaskArgs{WorkerID: "copy"}) // backup: attempt 2
+
+	progressReport(t, c, sec(9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 1, Attempt: 1, Progress: 0.3})
+	progressReport(t, c, sec(12), ReportProgressArgs{WorkerID: "copy", Type: MapTask, TaskID: 1, Attempt: 2, Progress: 0.6})
+	progressReport(t, c, sec(13), ReportProgressArgs{WorkerID: "copy", Type: MapTask, TaskID: 1, Attempt: 1, Progress: 0.9}) // wrong worker
+	progressReport(t, c, sec(13), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 1, Attempt: 3, Progress: 0.9}) // no attempt 3
+	m := c.mapTasks[1]
+	if m.current.progress != 0.3 || !m.current.lastReportTime.Equal(sec(9)) {
+		t.Errorf("original: %+v, want progress 0.3 at 9 s", m.current)
+	}
+	if m.backup.progress != 0.6 || !m.backup.lastReportTime.Equal(sec(12)) {
+		t.Errorf("backup: %+v, want progress 0.6 at 12 s", m.backup)
+	}
+
+	// The original is silent since 9 s, the backup reported at 12 s: at
+	// 20 s the task is not late, at 22.5 s it is, and the backup is dropped.
+	if r := requestAs(t, c, sec(20), RequestTaskArgs{WorkerID: "other"}); r.Type != WaitTask {
+		t.Fatalf("at 20 s: got %v %d, want WaitTask (the backup reported 8 s ago)", r.Type, r.TaskID)
+	}
+	r := requestAs(t, c, sec(22.5), RequestTaskArgs{WorkerID: "other"})
+	if r.Type != MapTask || r.TaskID != 1 || c.mapTasks[1].backup != nil {
+		t.Fatalf("at 22.5 s: got %v %d, backup %+v; want map 1 reassigned and no backup", r.Type, r.TaskID, c.mapTasks[1].backup)
+	}
+}
+
+// TestFirstCompletionWins: whichever attempt reports first completes the
+// task (its address is the one recorded) and the backup is cleared; the
+// other attempt's later report changes nothing.
+func TestFirstCompletionWins(t *testing.T) {
+	c := specCoordinator(t, 2, []float64{2})
+	progressReport(t, c, sec(8), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 1, Attempt: 1})
+	requestAs(t, c, sec(8), RequestTaskArgs{WorkerID: "copy"}) // backup: attempt 2
+
+	c.now = func() time.Time { return sec(10) }
+	for _, a := range []ReportTaskArgs{
+		{WorkerID: "copy", Addr: "copy:1", Type: MapTask, TaskID: 1, Attempt: 2}, // the backup wins
+		{WorkerID: "slow", Addr: "slow:1", Type: MapTask, TaskID: 1, Attempt: 1},
+	} {
+		if err := c.ReportTask(&a, &ReportTaskReply{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := c.mapTasks[1]
+	if m.state != done || m.addr != "copy:1" || m.backup != nil || c.mapsDone != 2 {
+		t.Fatalf("after both reports: state %v, addr %q, backup %+v, mapsDone %d; want done, copy:1, nil, 2",
+			m.state, m.addr, m.backup, c.mapsDone)
+	}
+	if d := c.mapDurations; d.count != 2 || d.max != 2*time.Second {
+		t.Errorf("map durations = %+v, want 2 completions, longest 2 s (the backup ran 2 s)", d)
+	}
+}
+
+// TestFetchFailureResetClearsBackup: a map reset by a fetch failure has no
+// backup, and a reduce whose backup fails keeps its original attempt.
+func TestFetchFailureResetClearsBackup(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 1)             // reduce 0 attempt 1, worker ""
+	c.mapTasks[0].backup = &run{worker: "x", attempt: 9} // cannot happen for a done map; the reset must clear it anyway
+	c.reduceTasks[0].attempt = 2
+	c.reduceTasks[0].backup = &run{worker: "copy", attempt: 2, startTime: t0, lastReportTime: t0}
+
+	fetchFailure(t, c, 0, 2, 0, "h1:1") // the backup cannot fetch from the holder
+	if m := c.mapTasks[0]; m.state != idle || m.backup != nil {
+		t.Errorf("map 0 after the reset: state %v, backup %+v; want idle, nil", m.state, m.backup)
+	}
+	if r := c.reduceTasks[0]; r.state != inProgress || r.backup != nil || r.current.attempt != 1 {
+		t.Errorf("reduce 0: state %v, backup %+v, current attempt %d; want the original attempt 1 still running",
+			r.state, r.backup, r.current.attempt)
+	}
+}
+
+// TestSpeculateOff: with MR_SPECULATE=0 no copy is ever made.
+func TestSpeculateOff(t *testing.T) {
+	t.Setenv("MR_SPECULATE", "0")
+	c := newCoordinator(make([]string, 2), 1)
+	if c.speculate {
+		t.Fatal("MR_SPECULATE=0 but speculation is on")
+	}
+	completeMap(t, c, "fast", 0, t0, sec(2))
+	requestAs(t, c, sec(2), RequestTaskArgs{WorkerID: "slow"}) // map 1
+	progressReport(t, c, sec(9.9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 1, Attempt: 1})
+	if r := requestAs(t, c, sec(10), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("got %v %d, want WaitTask (speculation off)", r.Type, r.TaskID)
+	}
+}
+
+// TestNoCopyBeforeAnyCompletion: without a completed task of the same type
+// there is nothing to compare with, so no copy, however long a task runs.
+func TestNoCopyBeforeAnyCompletion(t *testing.T) {
+	c := specCoordinator(t, 1, nil) // map 0 running on "slow", nothing completed
+	progressReport(t, c, sec(9.9), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 0, Attempt: 1})
+	if r := requestAs(t, c, sec(10), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("got %v %d, want WaitTask (no completed map yet)", r.Type, r.TaskID)
+	}
+}
+
+// TestThresholdTwiceMean: when twice the mean of the completed durations is
+// above both the 7 s floor and the longest (completed 8 s and 9 s: 17 s), it
+// is the threshold: no copy at 12 s, a copy at 18 s.
+func TestThresholdTwiceMean(t *testing.T) {
+	c := specCoordinator(t, 3, []float64{8, 9})
+	progressReport(t, c, sec(11.5), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 2, Attempt: 1})
+	if r := requestAs(t, c, sec(12), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("at 12 s: got %v %d, want WaitTask (threshold 17 s)", r.Type, r.TaskID)
+	}
+	progressReport(t, c, sec(17.5), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 2, Attempt: 1})
+	if r := requestAs(t, c, sec(18), RequestTaskArgs{WorkerID: "idle"}); r.Type != MapTask || r.TaskID != 2 {
+		t.Fatalf("at 18 s: got %v %d, want a copy of map 2", r.Type, r.TaskID)
+	}
+}
+
+// TestThresholdLongest: when the longest completed duration is above both
+// the 7 s floor and twice the mean (completed 1, 1, 1 and 12 s: 12 s), it is
+// the threshold: no copy at 9 s, a copy at 13 s.
+func TestThresholdLongest(t *testing.T) {
+	c := specCoordinator(t, 5, []float64{1, 1, 1, 12})
+	progressReport(t, c, sec(8.5), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 4, Attempt: 1})
+	if r := requestAs(t, c, sec(9), RequestTaskArgs{WorkerID: "idle"}); r.Type != WaitTask {
+		t.Fatalf("at 9 s: got %v %d, want WaitTask (threshold 12 s)", r.Type, r.TaskID)
+	}
+	progressReport(t, c, sec(12.5), ReportProgressArgs{WorkerID: "slow", Type: MapTask, TaskID: 4, Attempt: 1})
+	if r := requestAs(t, c, sec(13), RequestTaskArgs{WorkerID: "idle"}); r.Type != MapTask || r.TaskID != 4 {
+		t.Fatalf("at 13 s: got %v %d, want a copy of map 4", r.Type, r.TaskID)
+	}
+}
+
+// TestFetchFailureOfOriginalPromotesBackup: when the original attempt of a
+// reduce task with a backup cannot fetch, the backup becomes the current
+// attempt (its worker, attempt and start) and the task stays in progress;
+// later reports from the old original are stale.
+func TestFetchFailureOfOriginalPromotesBackup(t *testing.T) {
+	c := reducePhase(t, []string{"h1:1"}, 1) // reduce 0: attempt 1, worker ""
+	backup := run{worker: "copy", attempt: 2, startTime: sec(8), lastReportTime: sec(8)}
+	c.reduceTasks[0].attempt = 2
+	c.reduceTasks[0].backup = &backup
+
+	fetchFailure(t, c, 0, 1, 0, "") // the original fails; an empty Addr resets no map
+	r := c.reduceTasks[0]
+	if r.state != inProgress || r.backup != nil || r.current != backup {
+		t.Fatalf("after the original's failure: state %v, current %+v, backup %+v; want in progress with the former backup as current",
+			r.state, r.current, r.backup)
+	}
+
+	fetchFailure(t, c, 0, 1, 0, "") // the old original again: stale
+	progressReport(t, c, sec(9), ReportProgressArgs{WorkerID: "", Type: ReduceTask, TaskID: 0, Attempt: 1, Progress: 0.9})
+	if r := c.reduceTasks[0]; r.state != inProgress || r.current != backup {
+		t.Errorf("reports from the old original changed the task: state %v, current %+v", r.state, r.current)
+	}
+}
+
+// TestSpeculateOnByDefault: with MR_SPECULATE unset (or empty),
+// newCoordinator turns speculation on.
+func TestSpeculateOnByDefault(t *testing.T) {
+	t.Setenv("MR_SPECULATE", "")
+	if c := newCoordinator([]string{"a"}, 1); !c.speculate {
+		t.Fatal("MR_SPECULATE unset, but speculation is off")
 	}
 }

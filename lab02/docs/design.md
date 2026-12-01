@@ -133,8 +133,65 @@ The 10 s timeout now counts from the last progress report, not from the
 assignment. A slow but live worker is therefore not declared dead. The
 consequence: a worker that is alive but stuck (its reporter keeps running
 while the task makes no progress) no longer times out. Only speculative
-execution, step (b) of 2.3, will recover such a task. Speculation is off
-for now (`Coordinator.speculate` is false).
+execution recovers such a task.
+
+## Speculative execution (2.3)
+
+When a worker asks for work and there is no idle task and no late task, the
+coordinator may give it a **backup**: a second attempt of a slow task,
+running at the same time as the original.
+
+**The rule.** The hard requirement is that, when no worker is slow or
+fails, no task runs more than once. In `mrapps/jobcount.go` maps sleep 2 to
+5 s by design, and one extra copy fails the job count test. So the rule
+does not use a fixed progress rate: map progress stays 0 while `mapf` runs,
+so every map would look stuck. Instead it compares a task with the
+**completed** tasks of the same type. Each completion records how long the
+winning attempt took, from assignment to report (count, sum, longest, per
+type). A task in progress is a candidate only if:
+- at least one task of its type has completed (otherwise there is nothing
+  to compare with);
+- it has run longer than `max(minSpeculateAfter, 2 × mean, longest)` of the
+  completed durations;
+- it has no backup yet;
+- it runs on a worker other than the one asking, because a copy on the
+  same worker would gain nothing.
+
+Among the candidates the coordinator copies the one with the longest
+estimated time left, LATE's `(1 − p) / (p / elapsed)`. A progress of 0
+counts as the longest.
+
+**Why `minSpeculateAfter` = 7 s.** Early in a job, the first tasks to
+finish are the short ones. In the job count test, after the first ~2 s
+maps, twice their mean is ~4 s and the longest ~2 s, so without a floor a
+normal 4.5 s map would be copied and the test would fail intermittently.
+5 s is borderline: a 5 s map plus RPC and `-race` overhead can exceed it.
+7 s clears jobcount's 2 to 5 s spread with a 2 s margin, and stays well
+under the 10 s timeout. Tasks shorter than that (wc maps, every reduce) are
+never copied. The floor exists only to avoid copying normal tasks: since
+the timeout counts from the last progress report, speculation is the only
+remedy for a live but slow worker.
+
+**The backup.** It has its own attempt number, worker and start time, and
+it leaves the original attempt untouched.
+- Progress reports are accepted from either attempt, matched on worker
+  and attempt.
+- A task is late only when both attempts have been silent for more than
+  10 s. It is then reassigned as before, and the backup is dropped.
+- The first report completes the task: for a map, its `addr` is the
+  winner's; the backup is cleared, and the other attempt's later report
+  changes nothing.
+- A fetch-failure reset of a map clears its backup.
+- A fetch failure from one attempt of a reduce task drops only that
+  attempt: if the other one is still running, the task stays in progress
+  with it.
+
+**The cap.** At most `speculativeCap` (2) backups run at the same time,
+over both phases. They are counted from the tasks themselves, so no
+counter can drift.
+
+**`MR_SPECULATE=0`** turns speculation off (read once by `newCoordinator`;
+default on). It exists to compare with the 10 s timeout alone.
 
 ## Transport
 

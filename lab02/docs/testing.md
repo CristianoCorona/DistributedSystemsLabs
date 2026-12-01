@@ -49,6 +49,20 @@ From `lab02/`:
 | A progress report updates the current attempt's progress and report time; reports from an old attempt or another worker are ignored | `TestProgressReportUpdatesAttempt` |
 | A progress report with an invalid type or task ID is ignored without panic | `TestProgressReportInvalidIgnored` |
 | The timeout counts from the last progress report: a reporting task is not reassigned after 10 s, a silent one is | `TestReportingTaskIsNotReassigned` |
+| No copy for the job count test's spread (completed maps of 2 to 5 s, a running map at 6.5 s) | `TestNoCopyForNormalSpread` |
+| Early in the job (only ~2 s maps completed) the 7 s floor prevents a copy at 5.5 s; at 7.5 s a copy is made | `TestNoCopyEarlyInJob` |
+| A slow task's copy goes to another worker, never to the one running it, and leaves the original attempt unchanged | `TestCopyGoesToAnotherWorker` |
+| Among candidates, the one with the longest estimated time left (LATE) is copied | `TestCopyPicksLongestTimeLeft` |
+| At most two backups run at the same time | `TestSpeculativeCap` |
+| Progress from both attempts is accepted, others are ignored; a task is late only when both have been silent for 10 s | `TestBothAttemptsReport` |
+| The first completion wins (its address, its duration) and clears the backup; the other attempt's report changes nothing | `TestFirstCompletionWins` |
+| A fetch-failure reset clears a map's backup; a reduce whose backup fails keeps its original attempt | `TestFetchFailureResetClearsBackup` |
+| `MR_SPECULATE=0` gives no copies | `TestSpeculateOff` |
+| No copy before any task of that type has completed | `TestNoCopyBeforeAnyCompletion` |
+| When twice the mean is the largest term (completed 8 and 9 s), it is the threshold: no copy at 12 s, a copy at 18 s | `TestThresholdTwiceMean` |
+| When the longest completed is the largest term (completed 1, 1, 1 and 12 s), it is the threshold: no copy at 9 s, a copy at 13 s | `TestThresholdLongest` |
+| A fetch failure of a reduce's original attempt promotes the backup to current; the old original's reports are stale | `TestFetchFailureOfOriginalPromotesBackup` |
+| Speculation is on when `MR_SPECULATE` is unset | `TestSpeculateOnByDefault` |
 | A map task carries its input in `Content`; a reduce task carries every map's address in `MapAddrs` | `TestRequestTaskSendsContentAndMapAddrs` |
 | A fetch failure from the current attempt, at the holder's address, frees the reduce task and resets every map done there, and only those | `TestFetchFailureResetsHolderMaps` |
 | A fetch failure from a replaced attempt, or for a done reduce task, changes nothing | `TestFetchFailureStaleAttempt` |
