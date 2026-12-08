@@ -1,0 +1,356 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math/big"
+	"net"
+	"net/rpc"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/chord"
+	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/filestore"
+)
+
+func main() {
+
+	defer setupLogging()()
+
+	log.Println("Parse command line arguments")
+
+	var address, joinAddress string
+	var port, joinPort, stabilizationInterval, fixFingerInterval, checkPredecessorInterval, successorCount int
+	var nodeID *big.Int = new(big.Int)
+
+	parseArguments(
+		&address,
+		&port,
+		&joinAddress,
+		&joinPort,
+		&stabilizationInterval,
+		&fixFingerInterval,
+		&checkPredecessorInterval,
+		&successorCount,
+		nodeID,
+	)
+
+	log.Printf("Starting Chord node at %s:%d", address, port)
+
+	node := chord.NewNode(
+		address,
+		strconv.Itoa(port),
+		nodeID,
+		stabilizationInterval,
+		fixFingerInterval,
+		checkPredecessorInterval,
+		successorCount,
+	)
+	fs := filestore.NewFileStore("./filestore")
+
+	rpcClose, err := startRPCServer(address+":"+strconv.Itoa(port), node, fs)
+	if err != nil {
+		log.Printf("Starting RPC server: %v", err)
+		return
+	}
+	defer func() {
+		if err := rpcClose(); err != nil {
+			log.Printf("Stopping RPC server: %v", err)
+		}
+	}()
+
+	if joinAddress != "" && joinPort != -1 {
+		joinNode := chord.NodeRef{
+			AddressAndPort: joinAddress + ":" + strconv.Itoa(joinPort),
+		}
+		cleanup, err := node.Join(joinNode)
+		if err != nil {
+			panic(err)
+		}
+		defer cleanup()
+	} else {
+		cleanup, err := node.Create()
+		if err != nil {
+			panic(err)
+		}
+		defer cleanup()
+	}
+
+	log.Println("Chord node started. Enter commands (type 'Help' for a list of commands).")
+
+	scanner := bufio.NewScanner(os.Stdin)
+	for {
+		printPrompt()
+		if !scanner.Scan() {
+			break
+		}
+		line := scanner.Text()
+		handleCommand(line, node, fs)
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "Error reading from stdin:", err)
+	}
+}
+
+func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore) {
+	command := strings.Fields(line)[0]
+	args := strings.Fields(line)[1:]
+	switch command {
+	case "Help", "help", "h":
+		handleHelp()
+	case "Quit", "quit", "q":
+		os.Exit(0)
+	case "Lookup", "lookup", "lu":
+		handleLookup(node, args)
+	case "StoreFile", "storefile", "sf":
+		handleStoreFile(node, args)
+	case "PrintState", "printstate", "ps":
+		handlePrintState(node, filestore)
+	default:
+		fmt.Println("Unknown command. Type 'Help' for a list of commands.")
+	}
+}
+
+func handlePrintState(node *chord.Node, filestore *filestore.FileStore) {
+	fmt.Println(node.Self.NodeInformation())
+	fmt.Println(filestore.FileInformation())
+	fmt.Println("Successors:")
+	for _, s := range node.Successors {
+		if s.ID != nil {
+			fmt.Println("  " + s.NodeInformation())
+		} else {
+			fmt.Println("  nil")
+		}
+	}
+
+	fmt.Println("Predecessor:")
+	if node.Predecessor != nil {
+		fmt.Println("  " + node.Predecessor.NodeInformation())
+	} else {
+		fmt.Println("  nil")
+	}
+
+	fmt.Println("Finger Table:")
+	for i := 0; i < len(node.FingerTable); {
+		finger := node.FingerTable[i]
+		j := i + 1
+		for ; j < len(node.FingerTable); j++ {
+			nextFinger := node.FingerTable[j]
+			if (nextFinger.ID == nil && finger.ID != nil) ||
+				(nextFinger.ID != nil && finger.ID == nil) ||
+				finger.ID.Cmp(nextFinger.ID) != 0 {
+				break
+			}
+		}
+		fingerIndex := strconv.Itoa(i)
+		if j != i+1 {
+			fingerIndex += "-" + strconv.Itoa(j-1)
+		}
+		nodeInfo := "nil"
+		if finger.ID != nil {
+			nodeInfo = finger.NodeInformation()
+		}
+		fmt.Println("  " + fingerIndex + ": " + nodeInfo)
+		i = j
+	}
+}
+
+func handleStoreFile(node *chord.Node, args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: StoreFile <filepath>")
+		return
+	}
+	content, err := os.ReadFile(args[0])
+	if err != nil {
+		fmt.Println("Error reading file:", err)
+		return
+	}
+	successor, err := node.FindSuccessorIterative(chord.Hash(args[0]))
+	if err != nil {
+		fmt.Println("Error finding successor:", err)
+		return
+	}
+	rpcArgs := filestore.StoreFileArgs{
+		Filename: args[0],
+		Content:  content,
+	}
+	reply := filestore.StoreFileReply{}
+	err = call(successor.AddressAndPort, "FileStore.StoreFile", &rpcArgs, &reply)
+	if err != nil {
+		fmt.Println("Error storing file:", err)
+		return
+	}
+	fmt.Println("File stored successfully on node", successor.AddressAndPort)
+}
+
+func handleLookup(node *chord.Node, args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: Lookup <filename>")
+		return
+	}
+	successor, err := node.FindSuccessorIterative(chord.Hash(args[0]))
+	if err != nil {
+		fmt.Println("Error finding successor:", err)
+		return
+	}
+	rpcArgs := filestore.GetFileArgs{
+		Filename: args[0],
+	}
+	reply := filestore.GetFileReply{}
+	err = call(successor.AddressAndPort, "FileStore.GetFile", &rpcArgs, &reply)
+	if err != nil {
+		fmt.Println("Error looking up file:", err)
+		return
+	}
+	fmt.Println("File content (stored on node " + successor.AddressAndPort + "):")
+	fmt.Println(string(reply.Content))
+}
+
+func handleHelp() {
+	fmt.Println("Available commands:")
+	fmt.Println("  Help - Show this help message")
+	fmt.Println("  Lookup <filename> - Look up a file in the Chord network")
+	fmt.Println("  StoreFile <filepath> - Store a file in the Chord network")
+	fmt.Println("  PrintState - Print the state of the Chord node")
+	fmt.Println("  Quit - Quit the client")
+}
+
+func printPrompt() {
+	fmt.Println("Enter command (type 'Help' for a list of commands):")
+	fmt.Print("> ")
+}
+
+func parseArguments(
+	address *string,
+	port *int,
+	joinAddress *string,
+	joinPort *int,
+	stabilizationInterval *int,
+	fixFingerInterval *int,
+	checkPredecessorInterval *int,
+	successorCount *int,
+	nodeID *big.Int,
+) {
+	flag.StringVar(address, "a", "", "Address to listen on (ip address)")
+	flag.IntVar(port, "p", -1, "Port to listen on (port number)")
+	flag.StringVar(joinAddress, "ja", "", "Address of the existing node to join (ip address)")
+	flag.IntVar(joinPort, "jp", -1, "Port of the existing node to join (port number)")
+	flag.IntVar(stabilizationInterval, "ts", 0, "Time in milliseconds between stabilization runs [1, 60000]")
+	flag.IntVar(fixFingerInterval, "tff", 0, "Time in milliseconds between fix finger runs [1, 60000]")
+	flag.IntVar(checkPredecessorInterval, "tcp", 0, "Time in milliseconds between check predecessor runs [1, 60000]")
+	flag.IntVar(successorCount, "r", 0, "Number of successors to maintain [1, 32]")
+	id := flag.String("i", "", "Node ID (optional, if not provided, it will be generated from the address and port)")
+	flag.Parse()
+
+	if *address == "" {
+		fmt.Println("-a <address> is required")
+		os.Exit(1)
+	}
+	if *port == -1 {
+		fmt.Println("-p <port> is required")
+		os.Exit(1)
+	}
+	if *joinAddress == "" && *joinPort != -1 {
+		fmt.Println("-ja <address> is required when -jp <port> is provided")
+		os.Exit(1)
+	}
+	if *joinAddress != "" && *joinPort == -1 {
+		fmt.Println("-jp <port> is required when -ja <address> is provided")
+		os.Exit(1)
+	}
+	if *stabilizationInterval < 1 || *stabilizationInterval > 60000 {
+		fmt.Println("-ts <interval> must be in the range [1, 60000]")
+		os.Exit(1)
+	}
+	if *fixFingerInterval < 1 || *fixFingerInterval > 60000 {
+		fmt.Println("-tff <interval> must be in the range [1, 60000]")
+		os.Exit(1)
+	}
+	if *checkPredecessorInterval < 1 || *checkPredecessorInterval > 60000 {
+		fmt.Println("-tcp <interval> must be in the range [1, 60000]")
+		os.Exit(1)
+	}
+	if *successorCount < 1 || *successorCount > 32 {
+		fmt.Println("-r <count> must be in the range [1, 32]")
+		os.Exit(1)
+	}
+	if *id != "" {
+		*nodeID = *new(big.Int)
+		nodeID.SetString(*id, 16)
+	}
+}
+
+func setupLogging() (closeLog func()) {
+	logFile, err := os.OpenFile("chord_client.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	if err != nil {
+		log.Fatalf("Failed to open log file: %v", err)
+	}
+	log.SetOutput(logFile)
+	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
+	log.Println("Logging initialized")
+	return func() {
+		logFile.Close()
+	}
+}
+
+var rpcTimeout = 500 * time.Millisecond
+
+func call(addressAndPort string, method string, args interface{}, reply interface{}) error {
+	conn, err := net.DialTimeout("tcp", addressAndPort, rpcTimeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := rpc.NewClient(conn)
+	defer client.Close()
+	err = client.Call(method, args, reply)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func startRPCServer(address string, node *chord.Node, fs *filestore.FileStore) (func() error, error) {
+	server := rpc.NewServer()
+
+	if err := chord.RegisterRPC(server, node); err != nil {
+		return nil, fmt.Errorf("registering Chord RPC service: %w", err)
+	}
+	if err := filestore.RegisterRPC(server, fs); err != nil {
+		return nil, fmt.Errorf("registering file-store RPC service: %w", err)
+	}
+
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("listening on %s: %w", address, err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					log.Printf("Accepting RPC connection: %v", err)
+				}
+				return
+			}
+			go server.ServeConn(conn)
+		}
+	}()
+
+	return func() error {
+		err := listener.Close()
+		<-done
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	}, nil
+}
