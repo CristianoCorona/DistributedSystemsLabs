@@ -1,0 +1,14 @@
+pkg/
+api.key
+.api.key.trimmed
+*-handin.tar.gz
+
+# From Lab02
+*.so
+mr-out-*
+mr-[0-9]*-[0-9]*
+mr-tmp/
+# 2.2: the coordinator state file, its temporary files, test-mr-restart.sh
+mr-coordinator-state.json
+mr-coordinator-state.json.tmp-*
+src/main/mr-restart-tmp/
