@@ -2,8 +2,10 @@ package chord
 
 import (
 	"crypto/sha1"
-	"math"
+	"log"
 	"math/big"
+	"sync"
+	"time"
 )
 
 // Information needed to indentify and contact a Chord node
@@ -23,64 +25,111 @@ type Node struct {
 	Files map[string]string
 
 	currentFingerUpdateIndex int
+	stabilizeInterval        time.Duration
+	fixFingerInterval        time.Duration
+	checkPredecessorInterval time.Duration
+
+	lock sync.Mutex
 }
 
 var keySpaceNrBits int = 160
-
-func call(addressAndPort string, method string, args interface{}, reply interface{}) error {
-	return nil
-}
+var maxSteps int = 100
 
 func NewNode(address, port string, id *big.Int, stabilizeIntervalMs, fixFingerIntervalMs, checkPredecessorIntervalMs, nrSuccessors int) *Node {
 	addressAndPort := address + ":" + port
 	if id == nil {
-		id = hash(addressAndPort)
+		id = Hash(addressAndPort)
 	}
-	return &Node{
+
+	node := &Node{
 		Self: NodeRef{
 			AddressAndPort: addressAndPort,
 			ID:             id,
 		},
-		Successors:  make([]NodeRef, nrSuccessors),
-		Predecessor: nil,
-		FingerTable: make([]NodeRef, keySpaceNrBits),
-		Files:       make(map[string]string),
+		Successors:               make([]NodeRef, nrSuccessors),
+		Predecessor:              nil,
+		FingerTable:              make([]NodeRef, keySpaceNrBits+1),
+		Files:                    make(map[string]string),
+		currentFingerUpdateIndex: 0,
+		stabilizeInterval:        time.Duration(stabilizeIntervalMs) * time.Millisecond,
+		fixFingerInterval:        time.Duration(fixFingerIntervalMs) * time.Millisecond,
+		checkPredecessorInterval: time.Duration(checkPredecessorIntervalMs) * time.Millisecond,
+		lock:                     sync.Mutex{},
 	}
+
+	/*
+	 * Lock until released in Create or Join to prevent other nodes
+	 * from contacting this node before it is fully initialized
+	 */
+	node.lock.Lock()
+
+	log.Printf("Node created with ID %s at %s", node.Self.ID.Text(16), node.Self.AddressAndPort)
+
+	return node
 }
 
-func (n *Node) Create() error {
+func (n *Node) Create() (cleanup func(), err error) {
+	defer n.lock.Unlock()
+	log.Printf("Creating new Chord ring with node %s", n.Self.AddressAndPort)
 	n.Predecessor = nil
 	n.Successors[0] = n.Self
-	return nil
+	cleanup = startRecurringTasks(n)
+	return cleanup, nil
 }
 
-func (n *Node) Join(existingNode NodeRef) error {
+func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
+	defer n.lock.Unlock()
+	log.Printf("Joining Chord ring via node %s", existingNode.AddressAndPort)
 	n.Predecessor = nil
 
-	args := FindSuccessorArgs{ID: n.Self.ID}
-	reply := FindSuccessorReply{}
-	err := call(existingNode.AddressAndPort, "Node.FindSuccessor", &args, &reply)
-	if err != nil {
-		return err
+	closest := &existingNode
+	steps := 0
+	for {
+		args := FindSuccessorArgs{ID: n.Self.ID}
+		reply := FindSuccessorReply{}
+		err := call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply)
+		if err != nil {
+			return nil, err
+		}
+		if reply.Successor != nil {
+			n.Successors[0] = *reply.Successor
+			break
+		}
+		closest = reply.ClosestPrecedingNode
+		if steps++; steps > maxSteps {
+			return nil, err
+		}
 	}
-	n.Successors[0] = reply.Successor
-	return nil
+	cleanup = startRecurringTasks(n)
+	return cleanup, nil
 }
 
 func (n *Node) Stabilize() error {
+	n.lock.Lock()
+	successor := n.Successors[0]
+	n.lock.Unlock()
 	args := GetPredecessorArgs{}
 	reply := GetPredecessorReply{}
-	err := call(n.Successors[0].AddressAndPort, "Node.GetPredecessor", &args, &reply)
+	err := call(successor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
 	if err != nil {
 		return err
 	}
 	successorsPredecessor := reply.Predecessor
-	if successorsPredecessor != nil && inInterval(n.Self.ID, n.Successors[0].ID, successorsPredecessor.ID, false) {
-		n.Successors[0] = *successorsPredecessor
+	n.lock.Lock()
+	if n.Successors[0].ID != successor.ID {
+		n.lock.Unlock()
+		return nil // Successor has changed during the RPC call, so we abort this stabilization round
 	}
+	successor = n.Successors[0]
+
+	if successorsPredecessor != nil && inInterval(n.Self.ID, successor.ID, successorsPredecessor.ID, false) {
+		n.Successors[0] = *successorsPredecessor
+		successor = n.Successors[0]
+	}
+	n.lock.Unlock()
 	notifyArgs := NotifyArgs{Node: n.Self}
 	notifyReply := NotifyReply{}
-	err = call(n.Successors[0].AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
+	err = call(successor.AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
 	if err != nil {
 		return err
 	}
@@ -88,36 +137,103 @@ func (n *Node) Stabilize() error {
 }
 
 func (n *Node) Notify(node NodeRef) error {
+	n.lock.Lock()
+	defer n.lock.Unlock()
 	if n.Predecessor == nil || inInterval(n.Predecessor.ID, n.Self.ID, node.ID, false) {
 		n.Predecessor = &node
 	}
 	return nil
 }
 
+var two = big.NewInt(2)
+var ringSize = new(big.Int).Exp(two, big.NewInt(int64(keySpaceNrBits)), nil)
+
 func (n *Node) FixFingers() error {
+	n.lock.Lock()
+	defer n.lock.Unlock()
 	n.currentFingerUpdateIndex++
 	if n.currentFingerUpdateIndex > keySpaceNrBits {
 		n.currentFingerUpdateIndex = 1
 	}
-	fingerOffset, _ := big.NewFloat(math.Pow(2, float64(n.currentFingerUpdateIndex-1))).Int(nil)
-	fingerOffset.Add(n.Self.ID, fingerOffset)
-	successor, err := n.FindSuccessor(fingerOffset)
+	fingerOffset := new(big.Int).Exp(two, big.NewInt(int64(n.currentFingerUpdateIndex-1)), nil)
+	idPlusFingerOffset := new(big.Int).Add(n.Self.ID, fingerOffset)
+	fingerID := new(big.Int).Mod(idPlusFingerOffset, ringSize)
+
+	n.lock.Unlock()
+	successor, err := n.FindSuccessorIterative(fingerID)
 	if err != nil {
 		return err
 	}
-	n.FingerTable[n.currentFingerUpdateIndex] = successor
+	n.lock.Lock()
+	n.FingerTable[n.currentFingerUpdateIndex] = *successor
 	return nil
 }
 
 func (n *Node) CheckPredecessor() error {
+	if n.Predecessor == nil {
+		return nil
+	}
+	args := GetPredecessorArgs{}
+	reply := GetPredecessorReply{}
+	err := call(n.Predecessor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
+	if err != nil {
+		n.Predecessor = nil
+	}
 	return nil
 }
 
-func (n *Node) FindSuccessor(id *big.Int) (NodeRef, error) {
-	return NodeRef{}, nil
+func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
+	log.Printf("FindSuccessorIterative called with ID %s on node %s (%s)", id.Text(16), n.Self.AddressAndPort, n.Self.ID.Text(16))
+	steps := 0
+	successor, closestPrecedingNode, err := n.FindSuccessor(id)
+	if err != nil {
+		return nil, err
+	}
+	if successor != nil {
+		return successor, nil
+	}
+	for {
+		args := FindSuccessorArgs{ID: id}
+		reply := FindSuccessorReply{}
+		err = call(closestPrecedingNode.AddressAndPort, "Node.FindSuccessor", &args, &reply)
+		if err != nil {
+			return nil, err
+		}
+		successor = reply.Successor
+		closestPrecedingNode = reply.ClosestPrecedingNode
+		if successor != nil {
+			log.Printf("FindSuccessorIterative found successor %s (%s) for ID %s", successor.AddressAndPort, successor.ID.Text(16), id.Text(16))
+			return successor, nil
+		}
+		if steps++; steps > maxSteps {
+			return nil, err
+		}
+	}
 }
 
-func hash(addressAndPort string) *big.Int {
+func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingNode *NodeRef, err error) {
+	if inInterval(n.Self.ID, n.Successors[0].ID, id, true) {
+		return &n.Successors[0], nil, nil
+	} else {
+		closest, err := n.closestPrecedingNode(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, closest, nil
+	}
+}
+
+func (n *Node) closestPrecedingNode(id *big.Int) (*NodeRef, error) {
+	for i := keySpaceNrBits; i >= 1; i-- {
+		finger := n.FingerTable[i]
+		if finger.ID != nil && inInterval(n.Self.ID, id, finger.ID, false) {
+			return &finger, nil
+		}
+	}
+	return &n.Self, nil
+}
+
+func Hash(addressAndPort string) *big.Int {
 	hasher := sha1.New()
 	hasher.Write([]byte(addressAndPort))
 	return new(big.Int).SetBytes(hasher.Sum(nil))
@@ -133,4 +249,41 @@ func inInterval(start, end, id *big.Int, inclusiveEnd bool) bool {
 	} else {
 		return start.Cmp(id) < 0 || id.Cmp(end) < 0 || (inclusiveEnd && id.Cmp(end) == 0)
 	}
+}
+
+func startRecurringTasks(n *Node) (cleanup func()) {
+	log.Printf("Starting recurring tasks for node %s", n.Self.AddressAndPort)
+	stabilizationTicker := time.NewTicker(n.stabilizeInterval)
+	go func() {
+		for range stabilizationTicker.C {
+			n.Stabilize()
+		}
+		log.Printf("Stopped stabilization ticker for node %s", n.Self.AddressAndPort)
+	}()
+
+	fixFingerTicker := time.NewTicker(n.fixFingerInterval)
+	go func() {
+		for range fixFingerTicker.C {
+			n.FixFingers()
+		}
+		log.Printf("Stopped fix finger ticker for node %s", n.Self.AddressAndPort)
+	}()
+
+	checkPredecessorTicker := time.NewTicker(n.checkPredecessorInterval)
+	go func() {
+		for range checkPredecessorTicker.C {
+			n.CheckPredecessor()
+		}
+		log.Printf("Stopped check predecessor ticker for node %s", n.Self.AddressAndPort)
+	}()
+
+	return func() {
+		stabilizationTicker.Stop()
+		fixFingerTicker.Stop()
+		checkPredecessorTicker.Stop()
+	}
+}
+
+func (n *NodeRef) NodeInformation() string {
+	return n.AddressAndPort + " (" + n.ID.Text(16) + ")"
 }
