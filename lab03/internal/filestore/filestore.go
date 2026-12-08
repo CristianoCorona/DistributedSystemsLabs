@@ -1,0 +1,75 @@
+package filestore
+
+import (
+	"log"
+	"os"
+)
+
+type FileStore struct {
+	dir   string
+	files map[string]struct{}
+}
+
+func NewFileStore(dir string) *FileStore {
+	fs := &FileStore{
+		dir:   dir,
+		files: make(map[string]struct{}),
+	}
+	os.MkdirAll(dir, os.ModePerm)
+	return fs
+}
+
+func (fs *FileStore) FileInformation() string {
+	info := "Files:\n"
+	for filename := range fs.files {
+		info += "  " + filename + "\n"
+	}
+	return info
+}
+
+func (fs *FileStore) storeFile(filename string, content []byte) error {
+	log.Printf("Storing file %s in directory %s", filename, fs.dir)
+	file, err := os.CreateTemp(fs.dir, filename+"-*")
+	if err != nil {
+		log.Printf("Error creating temporary file: %v", err)
+		return err
+	}
+	log.Printf("Temporary file created: %s", file.Name())
+	defer func() {
+		log.Printf("Cleaning up temporary file: %s", file.Name())
+		file.Close()
+		os.Remove(file.Name())
+	}()
+
+	_, err = file.Write(content)
+	if err != nil {
+		log.Printf("Error writing to temporary file: %v", err)
+		return err
+	}
+	log.Printf("Successfully wrote to temporary file: %s", file.Name())
+
+	file.Close()
+	err = os.Rename(file.Name(), fs.dir+"/"+filename)
+	if err != nil {
+		log.Printf("Error renaming temporary file to final filename: %v", err)
+		return err
+	}
+	log.Printf("Successfully stored file %s in directory %s", filename, fs.dir)
+	fs.files[filename] = struct{}{}
+	return nil
+}
+
+func (fs *FileStore) getFile(filename string) ([]byte, error) {
+	if _, exists := fs.files[filename]; !exists {
+		return nil, os.ErrNotExist
+	}
+	filePath := fs.dir + "/" + filename
+	if _, err := os.Stat(filePath); os.IsNotExist(err) {
+		return nil, err
+	}
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return content, nil
+}
