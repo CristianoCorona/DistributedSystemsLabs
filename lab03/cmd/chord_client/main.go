@@ -98,8 +98,11 @@ func main() {
 }
 
 func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore) {
-	command := strings.Fields(line)[0]
-	args := strings.Fields(line)[1:]
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return // empty or blank line: nothing to do
+	}
+	command, args := fields[0], fields[1:]
 	switch command {
 	case "Help", "help", "h":
 		handleHelp()
