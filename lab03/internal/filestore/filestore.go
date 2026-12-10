@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // ErrInvalidName is returned for a file name that is not a plain name.
@@ -19,6 +20,7 @@ func validName(filename string) bool {
 
 type FileStore struct {
 	dir   string
+	mu    sync.Mutex
 	files map[string]struct{}
 }
 
@@ -32,6 +34,8 @@ func NewFileStore(dir string) *FileStore {
 }
 
 func (fs *FileStore) FileInformation() string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	info := "Files:\n"
 	for filename := range fs.files {
 		info += "  " + filename + "\n"
@@ -70,7 +74,9 @@ func (fs *FileStore) storeFile(filename string, content []byte) error {
 		return err
 	}
 	log.Printf("Successfully stored file %s in directory %s", filename, fs.dir)
+	fs.mu.Lock()
 	fs.files[filename] = struct{}{}
+	fs.mu.Unlock()
 	return nil
 }
 
@@ -78,7 +84,10 @@ func (fs *FileStore) getFile(filename string) ([]byte, error) {
 	if !validName(filename) {
 		return nil, ErrInvalidName
 	}
-	if _, exists := fs.files[filename]; !exists {
+	fs.mu.Lock()
+	_, exists := fs.files[filename]
+	fs.mu.Unlock()
+	if !exists {
 		return nil, os.ErrNotExist
 	}
 	filePath := fs.dir + "/" + filename

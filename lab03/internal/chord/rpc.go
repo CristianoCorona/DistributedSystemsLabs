@@ -67,7 +67,7 @@ func (n *NodeRPC) FindSuccessor(args *FindSuccessorArgs, reply *FindSuccessorRep
 }
 
 func (n *NodeRPC) GetPredecessor(args *GetPredecessorArgs, reply *GetPredecessorReply) error {
-	reply.Predecessor = n.node.Predecessor
+	reply.Predecessor = n.node.GetPredecessor()
 	return nil
 }
 

@@ -125,10 +125,11 @@ func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore
 }
 
 func handlePrintState(node *chord.Node, filestore *filestore.FileStore) {
-	fmt.Println(node.Self.NodeInformation())
+	state := node.State()
+	fmt.Println(state.Self.NodeInformation())
 	fmt.Println(filestore.FileInformation())
 	fmt.Println("Successors:")
-	for _, s := range node.Successors {
+	for _, s := range state.Successors {
 		if s.ID != nil {
 			fmt.Println("  " + s.NodeInformation())
 		} else {
@@ -137,18 +138,18 @@ func handlePrintState(node *chord.Node, filestore *filestore.FileStore) {
 	}
 
 	fmt.Println("Predecessor:")
-	if node.Predecessor != nil {
-		fmt.Println("  " + node.Predecessor.NodeInformation())
+	if state.Predecessor != nil {
+		fmt.Println("  " + state.Predecessor.NodeInformation())
 	} else {
 		fmt.Println("  nil")
 	}
 
 	fmt.Println("Finger Table:")
-	for i := 0; i < len(node.FingerTable); {
-		finger := node.FingerTable[i]
+	for i := 0; i < len(state.FingerTable); {
+		finger := state.FingerTable[i]
 		j := i + 1
-		for ; j < len(node.FingerTable); j++ {
-			nextFinger := node.FingerTable[j]
+		for ; j < len(state.FingerTable); j++ {
+			nextFinger := state.FingerTable[j]
 			if (nextFinger.ID == nil && finger.ID != nil) ||
 				(nextFinger.ID != nil && finger.ID == nil) ||
 				finger.ID.Cmp(nextFinger.ID) != 0 {

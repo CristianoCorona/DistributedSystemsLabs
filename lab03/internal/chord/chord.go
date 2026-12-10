@@ -105,7 +105,7 @@ func (n *Node) Stabilize() error {
 	}
 	successorsPredecessor := reply.Predecessor
 	n.lock.Lock()
-	if n.Successors[0].ID != successor.ID {
+	if n.Successors[0].ID.Cmp(successor.ID) != 0 {
 		n.lock.Unlock()
 		return nil // Successor has changed during the RPC call, so we abort this stabilization round
 	}
@@ -160,14 +160,21 @@ func (n *Node) FixFingers() error {
 }
 
 func (n *Node) CheckPredecessor() error {
-	if n.Predecessor == nil {
+	n.lock.Lock()
+	predecessor := n.Predecessor
+	n.lock.Unlock()
+	if predecessor == nil {
 		return nil
 	}
 	args := GetPredecessorArgs{}
 	reply := GetPredecessorReply{}
-	err := Call(n.Predecessor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
+	err := Call(predecessor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
 	if err != nil {
-		n.Predecessor = nil
+		n.lock.Lock()
+		if n.Predecessor == predecessor {
+			n.Predecessor = nil
+		}
+		n.lock.Unlock()
 	}
 	return nil
 }
@@ -207,25 +214,24 @@ func findSuccessorFrom(start NodeRef, id *big.Int) (*NodeRef, error) {
 }
 
 func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingNode *NodeRef, err error) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
 	if inInterval(n.Self.ID, n.Successors[0].ID, id, true) {
-		return &n.Successors[0], nil, nil
-	} else {
-		closest, err := n.closestPrecedingNode(id)
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, closest, nil
+		found := n.Successors[0]
+		return &found, nil, nil
 	}
+	closest := n.closestPrecedingNode(id)
+	return nil, &closest, nil
 }
 
-func (n *Node) closestPrecedingNode(id *big.Int) (*NodeRef, error) {
+func (n *Node) closestPrecedingNode(id *big.Int) NodeRef {
 	for i := keySpaceNrBits; i >= 1; i-- {
 		finger := n.FingerTable[i]
 		if finger.ID != nil && inInterval(n.Self.ID, id, finger.ID, false) {
-			return &finger, nil
+			return finger
 		}
 	}
-	return &n.Successors[0], nil
+	return n.Successors[0]
 }
 
 func Hash(addressAndPort string) *big.Int {
@@ -235,7 +241,35 @@ func Hash(addressAndPort string) *big.Int {
 }
 
 func (n *Node) GetPredecessor() *NodeRef {
-	return n.Predecessor
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.Predecessor == nil {
+		return nil
+	}
+	predecessor := *n.Predecessor
+	return &predecessor
+}
+
+type State struct {
+	Self        NodeRef
+	Successors  []NodeRef
+	Predecessor *NodeRef
+	FingerTable []NodeRef
+}
+
+func (n *Node) State() State {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	state := State{
+		Self:        n.Self,
+		Successors:  append([]NodeRef(nil), n.Successors...),
+		FingerTable: append([]NodeRef(nil), n.FingerTable...),
+	}
+	if n.Predecessor != nil {
+		predecessor := *n.Predecessor
+		state.Predecessor = &predecessor
+	}
+	return state
 }
 
 func inInterval(start, end, id *big.Int, inclusiveEnd bool) bool {
