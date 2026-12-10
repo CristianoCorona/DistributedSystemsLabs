@@ -150,22 +150,23 @@ var ringSize = new(big.Int).Exp(two, big.NewInt(int64(keySpaceNrBits)), nil)
 
 func (n *Node) FixFingers() error {
 	n.lock.Lock()
-	defer n.lock.Unlock()
 	n.currentFingerUpdateIndex++
 	if n.currentFingerUpdateIndex > keySpaceNrBits {
 		n.currentFingerUpdateIndex = 1
 	}
-	fingerOffset := new(big.Int).Exp(two, big.NewInt(int64(n.currentFingerUpdateIndex-1)), nil)
+	index := n.currentFingerUpdateIndex
+	fingerOffset := new(big.Int).Exp(two, big.NewInt(int64(index-1)), nil)
 	idPlusFingerOffset := new(big.Int).Add(n.Self.ID, fingerOffset)
 	fingerID := new(big.Int).Mod(idPlusFingerOffset, ringSize)
-
 	n.lock.Unlock()
+
 	successor, err := n.FindSuccessorIterative(fingerID)
 	if err != nil {
 		return err
 	}
 	n.lock.Lock()
-	n.FingerTable[n.currentFingerUpdateIndex] = *successor
+	n.FingerTable[index] = *successor
+	n.lock.Unlock()
 	return nil
 }
 
