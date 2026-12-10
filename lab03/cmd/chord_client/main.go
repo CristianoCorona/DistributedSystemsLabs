@@ -214,7 +214,7 @@ func handleLookup(node *chord.Node, args []string) {
 		fmt.Println("Error looking up file:", err)
 		return
 	}
-	fmt.Println("File content (stored on node " + successor.AddressAndPort + "):")
+	fmt.Println("File content (stored on node " + successor.NodeInformation() + "):")
 	fmt.Println(string(reply.Content))
 }
 
