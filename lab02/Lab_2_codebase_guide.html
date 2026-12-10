@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 2 codebase guide</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday study: a reader's companion to a codebase, calm and dense
+   IDEA an annotated field guide: every struct laid out like a specimen card, every field labelled with who writes it and what the paper calls it
+   PICTURE the struct explorer: cards of the real structs, a click on a field opens its notes beside them
+   COLOUR same family as the code tour: ice #dff1f7, ink #06222e, hot pink #ff2e7e for the selected field and the path; night #06222e
+   TYPE Space Grotesk 700 headings, Inter text, JetBrains Mono for identifiers
+   LAYOUT laptop: explorer (cards left, notes right, sticky), then flow lanes, theory table, reading path; phone: stacked, notes under the cards */
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#dff1f7);--card:light-dark(#ffffff,#0b3242);--line:light-dark(#9cc3d1,#2d5a6b);--muted:light-dark(#3d5c68,#a9cbd6);--hot:#ff2e7e;--hotink:light-dark(#c8105a,#ff6fa5);--tint:light-dark(#fff0f5,#3a1a2c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",system-ui,sans-serif;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(32px,5vw,50px);text-wrap:balance}
+h2{font-size:clamp(24px,3vw,32px);margin-bottom:10px;text-wrap:balance}
+h3{font-size:19px}
+p{margin:0 0 10px;max-width:72ch}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13.5px}
+code{overflow-wrap:anywhere}
+.scroll{overflow-x:auto}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.alt{background:var(--card);border-block:1px solid var(--line)}
+.wrap{max-width:1240px;margin:0 auto}
+.lede{font-size:17px;color:var(--muted);margin-top:12px}
+.sub{color:var(--muted);margin-bottom:18px}
+.facts{display:flex;flex-wrap:wrap;gap:8px 26px;margin-top:16px}
+.facts b{font-family:"Space Grotesk",system-ui,sans-serif;font-size:26px;display:block;line-height:1}
+.facts span{font-size:13px;color:var(--muted)}
+nav.scroll{display:flex;gap:6px;margin-top:20px;padding-bottom:4px}
+nav a{flex:none;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:6px 14px;font-size:14px}
+nav a:hover{border-color:var(--hot)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.tabs button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.alt .tabs button{background:var(--bg)}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.explorer{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:24px;align-items:start}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+.sc{background:var(--bg);border:1.5px solid var(--ink);border-radius:12px;overflow:hidden}
+.sc.wide{grid-column:1/-1}
+.sc h3{font-family:"JetBrains Mono",monospace;font-size:15px;letter-spacing:0;padding:10px 12px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.sc h3 small{font:400 12px Inter,sans-serif;color:var(--muted);align-self:center}
+.sc .fl{display:grid;grid-template-columns:repeat(var(--c,1),minmax(0,1fr))}
+.f{display:flex;justify-content:space-between;gap:10px;width:100%;text-align:left;font:13.5px "JetBrains Mono",monospace;color:var(--ink);background:transparent;border:0;border-bottom:1px solid var(--line);padding:9px 12px;min-height:40px;cursor:pointer;align-items:center}
+.f span{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.f:hover{background:var(--tint)}
+.f[aria-pressed=true]{background:var(--hot);color:#fff}
+.f[aria-pressed=true] span{color:#fff}
+.notes{position:sticky;top:16px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:12px}
+.alt .notes{background:var(--bg)}
+.notes .id{font-family:"JetBrains Mono",monospace;font-size:20px;color:var(--hotink);overflow-wrap:anywhere}
+.notes dl{margin:0;display:grid;gap:10px}
+.notes dt{font-size:13px;font-weight:600;color:var(--muted)}
+.notes dd{margin:0}
+.theory{border-left:3px solid var(--hot);padding-left:12px}
+.lanes{display:grid;grid-template-columns:minmax(0,1fr) minmax(90px,.55fr) minmax(0,1fr);border-top:2px solid var(--ink)}
+.lh{font-weight:600;font-size:14px;padding:10px 8px;border-bottom:1px solid var(--line);color:var(--muted)}
+.lh.mid{text-align:center}
+.cell{padding:10px 10px;border-bottom:1px solid var(--line);font-size:14.5px;overflow-wrap:anywhere}
+.cell b{font-family:"JetBrains Mono",monospace;font-size:13.5px;display:block;color:var(--ink)}
+.cell.on{background:var(--card)}
+.alt .cell.on{background:var(--bg)}
+.arrow{display:flex;flex-direction:column;justify-content:center;align-items:center;border-bottom:1px solid var(--line);padding:6px 4px;text-align:center}
+.arrow i{font-style:normal;font:600 12px "JetBrains Mono",monospace;color:var(--hotink);overflow-wrap:anywhere}
+.arrow svg{width:100%;height:14px}
+.arrow line{stroke:var(--hot);stroke-width:2}
+.arrow path{fill:var(--hot)}
+.gor{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:26px}
+.gor div{border-top:2px solid var(--ink);padding-top:10px}
+.gor p{color:var(--muted);font-size:15px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--muted);font-weight:600}
+td:first-child{font-weight:600}
+td small{display:block;color:var(--muted);font-weight:400;font-size:12.5px}
+.path{counter-reset:s;display:grid;gap:0}
+.step{display:grid;grid-template-columns:76px minmax(0,1fr) minmax(0,1fr);gap:20px;padding:18px 0;border-top:1px solid var(--line)}
+.step .n{font:700 44px/1 "Space Grotesk",system-ui,sans-serif;color:var(--hot)}
+.step .n small{display:block;font:400 13px Inter,sans-serif;color:var(--muted);margin-top:6px}
+.step ul{margin:6px 0 0;padding-left:18px}
+.step li{margin-bottom:4px}
+.check{background:var(--card);border-radius:10px;padding:12px 14px;font-size:15px}
+.check b{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
+.check label{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:14px;cursor:pointer;min-height:32px}
+.check input{width:18px;height:18px;accent-color:var(--hot)}
+.prog{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:6px 0 4px;max-width:420px}
+.prog i{display:block;height:100%;background:var(--hot);width:0;transition:width .3s}
+footer{font-size:13px;color:var(--muted);margin-top:20px}
+@media(max-width:900px){.explorer{grid-template-columns:minmax(0,1fr)}.notes{position:static}.gor{grid-template-columns:minmax(0,1fr)}.step{grid-template-columns:56px minmax(0,1fr)}.step .check{grid-column:2}}
+@media(max-width:600px){.cards{grid-template-columns:minmax(0,1fr)}.sc .fl{grid-template-columns:minmax(0,1fr)}table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:6.5em}.stack td::before{content:attr(data-l);float:inline-start;width:6em;margin-inline-start:-6.5em;color:var(--muted);font-size:12px;font-weight:400}.lanes{grid-template-columns:minmax(0,1fr) 64px minmax(0,1fr)}.cell{font-size:13.5px;padding:8px 6px}.step .n{font-size:32px}}
+@media(prefers-reduced-motion:reduce){.prog i{transition:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <h1>Reading the Lab 2 code: the structs, the paths through them, and the order to read them in</h1>
+  <p class="lede">The MapReduce implementation is two tables of tasks inside one coordinator, four kinds of message, and a worker loop. Learn the tables first, follow one map and one reduce task through the code, then read the failure paths. Each part is tied to the MapReduce paper (Dean and Ghemawat, OSDI 2004) and, for speculation, to LATE (Zaharia et al., OSDI 2008).</p>
+  <div class="facts">
+    <div><b>≈1,700</b><span>lines of Go in src/mr</span></div>
+    <div><b>≈2,150</b><span>lines of tests</span></div>
+    <div><b>4</b><span>files: rpc, coordinator, worker, state</span></div>
+    <div><b>≈2.5 h</b><span>to read it in order</span></div>
+  </div>
+  <nav class="scroll" aria-label="Sections">
+    <a href="#structs">Structs</a><a href="#flow">Execution flow</a><a href="#conc">Concurrency</a><a href="#theory">Theory map</a><a href="#path">Reading path</a>
+  </nav>
+</div></header>
+
+<section class="band alt" id="structs"><div class="wrap">
+  <h2>The state lives in a few structs; click a field to see who touches it</h2>
+  <p class="sub">Every field below exists in the code with this name and type. The notes say what it means, which functions write and read it, and what the paper calls it.</p>
+  <div class="tabs" role="group" aria-label="Struct group" id="gtabs"></div>
+  <div class="explorer">
+    <div class="cards" id="cards"></div>
+    <aside class="notes" id="notes" aria-live="polite"></aside>
+  </div>
+</div></section>
+
+<section class="band" id="flow"><div class="wrap">
+  <h2>One task, call by call, across the two processes</h2>
+  <p class="sub">Read down: each row is one step, in the process where it runs. A pink arrow is a message on the network.</p>
+  <div class="tabs" role="group" aria-label="Flow" id="ftabs"></div>
+  <div class="lanes" id="lanes"></div>
+</div></section>
+
+<section class="band alt" id="conc"><div class="wrap">
+  <h2>What runs at the same time, and what protects it</h2>
+  <p class="sub">The code has very little shared state on purpose; this is all of it.</p>
+  <div class="gor">
+    <div><h3>Coordinator process</h3><p><code>main</code> polls <code>Done()</code> every second. <code>net/rpc</code> runs every incoming call in its own goroutine, so handlers race with each other and with <code>Done()</code>. One <code>sync.Mutex</code>, <code>c.mu</code>, guards every field. Handlers hold it for the whole call except <code>reportReduce</code>, which drops it while writing <code>mr-out-Y</code>. The only disk write under the lock is <code>persist()</code>, deliberately.</p></div>
+    <div><h3>Worker process</h3><p>The main goroutine runs the loop and the task itself. Each task starts one progress goroutine; <code>p.set</code> and the goroutine share one float under <code>progressReporter.mu</code>, and <code>p.stop()</code> waits for the goroutine to end before the task is reported. <code>logRetries</code> is set once by <code>Worker()</code> before any call; <code>coordinatorWait</code> and <code>progressInterval</code> are changed only by tests.</p></div>
+    <div><h3>File server (inside each worker)</h3><p><code>srv.Accept</code> runs in its own goroutine and serves each reducer's connection concurrently. It only reads files from <code>MR_DATA_DIR</code> and shares no memory with the loop. A half-written file is never visible because <code>doMap</code> renames each file into place only when it is complete.</p></div>
+  </div>
+</div></section>
+
+<section class="band" id="theory"><div class="wrap">
+  <h2>Where the paper's ideas live in the code, and where we differ</h2>
+  <p class="sub">Section numbers refer to the MapReduce paper. The differences are the interesting part for an oral exam.</p>
+  <table class="stack">
+    <thead><tr><th>Concept</th><th>In the code</th><th>Difference from the paper</th></tr></thead>
+    <tbody id="th"></tbody>
+  </table>
+</div></section>
+
+<section class="band alt" id="path"><div class="wrap">
+  <h2>A reading path in ten steps</h2>
+  <p class="sub">Each step builds on the previous one. Tick a step when you can answer its check question without looking; the ticks stay in this browser.</p>
+  <div class="prog" aria-hidden="true"><i id="pbar"></i></div>
+  <p class="sub" id="ptxt" style="margin-bottom:10px"></p>
+  <div class="path" id="steps"></div>
+  <footer>Built from the code on branch Lab02-2.2-fix, 1 December 2026. Functions are named rather than given line numbers, so the guide survives comment edits. The paper is paraphrased, not quoted.</footer>
+</div></section>
+
+<script>
+{
+const G={
+mem:{name:'Coordinator memory',cards:[
+{s:'Coordinator',k:'coordinator.go',wide:true,c:2,f:[
+['mu','sync.Mutex','Guards every field below. net/rpc runs each call in its own goroutine, so every handler and Done() lock it first.','every handler, Done','every handler, Done','The paper has one master and says nothing about its threads; this is our implementation detail.'],
+['mapTasks','[]task','One task per input file; the index is the map task number X used in the file names mr-X-Y.','newCoordinator, pickTask, ReportTask, ReportFetchFailure, restoreTask','RequestTask, snapshot, jobDone','The M map tasks, one per input split (§3.1).'],
+['reduceTasks','[]task','nReduce tasks; the index is the reduce task number Y.','newCoordinator, pickTask, reportReduce, ReportFetchFailure, restoreTask','RequestTask, jobDone, snapshot','The R reduce tasks (§3.1).'],
+['nReduce','int','R. Sent in every reply so the map side knows how many buckets to write.','newCoordinator','RequestTask, mismatch','R, chosen by the user (§3.1); mrcoordinator passes 10.'],
+['mapsDone','int','How many map tasks are done. Incremented once per task (guarded by the done check), decremented by a reset, recomputed on restore. Decides the phase.','ReportTask, ReportFetchFailure, restoreState','RequestTask, jobDone','Derived bookkeeping: the paper keeps only per-task state.'],
+['reducesDone','int','How many reduce tasks are done. When it reaches nReduce the job is done.','reportReduce, restoreState','RequestTask, jobDone','The job ends when all reduces complete (§3.1, step 7).'],
+['now','func() time.Time','The clock: time.Now in production, a fake one in unit tests, so a test can make 10 s pass instantly.','newCoordinator, tests','RequestTask, ReportTaskProgress, ReportTask, reportReduce, Done, restoreState','Not in the paper: testability.'],
+['workers','map[string]workerInfo','Every worker that asked for work, by WorkerID: its last address and how many times its maps were reset. Diagnostics only; not saved.','RequestTask, ReportFetchFailure','ReportFetchFailure','Close to the paper\'s list of worker machines, which the master pings (§3.3). We do not ping.'],
+['verbose','bool','MR_VERBOSE=1: log assignments, fetch failures, resets.','newCoordinator','logAssign, logf',''],
+['outDir','string','Where mr-out-Y and the state file are written: "." in production, a temp dir in tests.','newCoordinator, tests','reportReduce, MakeCoordinator','The paper\'s reduce output goes to the global file system (§3.1); ours goes to the coordinator\'s disk.'],
+['speculate','bool','Speculative copies on, unless MR_SPECULATE=0.','newCoordinator','speculative','Backup tasks (§3.6) can be turned off, as in the paper\'s measurement without them.'],
+['speculativeCap','int','At most 2 backups at once, over both phases.','newCoordinator','speculative','LATE\'s SpeculativeCap.'],
+['mapDurations','durations','Completed map durations: what "normal" means for the speculation threshold.','finish','speculative','LATE compares tasks with each other rather than with a fixed rate.'],
+['reduceDurations','durations','The same for reduce tasks.','finish','speculative',''],
+['doneSince','time.Time','When Done() first saw the job done; the 2 s exit grace counts from it.','Done','Done','Not in the paper: lets idle workers receive ExitTask.'],
+['statePath','string','The state file. Empty turns persistence off, which is how unit tests avoid the disk.','MakeCoordinator, tests','persist, restoreState, removeState','Checkpoint location for master failure (§3.3).'],
+['finished','bool','Set when Done() first returns true: the state file is removed and never written again.','Done','persist','']]},
+{s:'task',k:'coordinator.go',f:[
+['state','taskState','idle, inProgress or done. The order is fixed because it is saved as a number.','pickTask, ReportTask, reportReduce, ReportFetchFailure, restoreTask','RequestTask, speculative, saveTask','Exactly the paper\'s three task states (§3.2).'],
+['current','run','The attempt handed out last, other than a backup.','pickTask, ReportFetchFailure (promotion), restoreTask','lastHeard, runOf, speculative, saveTask','The identity of the worker running the task (§3.2).'],
+['backup','*run','A speculative copy running at the same time, or nil. Cleared by the first report, a timeout or a reset.','pickTask, finish, ReportFetchFailure','lastHeard, runOf, backupsRunning','A backup task (§3.6).'],
+['filename','string','Map only: the input file name, passed to mapf as is (the indexer prints it).','newCoordinator','RequestTask, snapshot, mismatch','The input split\'s name.'],
+['attempt','int','How many times the task has been handed out; the next attempt is attempt + 1. Saved, so numbers stay unique across restarts.','pickTask, restoreTask','RequestTask, saveTask','Not in the paper; Hadoop calls these task attempts.'],
+['addr','string','Map only: the file server of the worker that reported it done, where reducers fetch mr-X-*. Cleared by a reset.','ReportTask, ReportFetchFailure, restoreTask','RequestTask (MapAddrs), ReportFetchFailure, saveTask','The locations of the intermediate regions, pushed to reducers (§3.2).'],
+['content','[]byte','Map only: the input file, read once by loadInputs, sent in the reply. Not saved.','loadInputs','RequestTask','The paper reads splits from GFS near the worker (§3.4); we ship them.']]},
+{s:'run',k:'coordinator.go',f:[
+['worker','string','WorkerID of the worker running this attempt. A progress report from another worker is stale.','pickTask, restoreTask','ReportTaskProgress, speculative, saveTask','Worker identity (§3.2).'],
+['attempt','int','This attempt\'s number. Reports carry it; runOf finds the run by it.','pickTask, restoreTask','runOf, ReportFetchFailure','Lets old and new attempts be told apart.'],
+['startTime','time.Time','When this attempt was handed out (or the restart, if restored).','pickTask, restoreTask','finish, speculative','LATE\'s elapsed time.'],
+['lastReportTime','time.Time','When this attempt last reported progress. The 10 s timeout counts from it.','pickTask, ReportTaskProgress, restoreTask','lastHeard','Replaces the paper\'s pings (§3.3): the worker reports, the master never asks.'],
+['progress','float64','0 to 1, as reported by the worker.','ReportTaskProgress','speculative (timeLeft)','LATE\'s progress score.'],
+['restored','bool','Reloaded after a restart: its start is unknown, so it is never timed.','restoreTask','finish','']]},
+{s:'durations',k:'coordinator.go',f:[
+['count','int','Completed tasks of one type.','finish','speculative','Speculation needs at least one completed task.'],
+['sum','time.Duration','Total of their durations: the mean is sum / count.','finish','speculative','Threshold part: 2 × mean.'],
+['max','time.Duration','The longest completed duration.','finish','speculative','Threshold part: longer than any normal task.']]},
+{s:'workerInfo',k:'coordinator.go',f:[
+['addr','string','The worker\'s file server address, as last sent in RequestTask.','RequestTask','ReportFetchFailure','Machine identity.'],
+['resets','int','How many times its maps were reset. At 2 the coordinator logs that the worker is alive but unreachable (firewall).','ReportFetchFailure','ReportFetchFailure','Not in the paper: a diagnostic for AWS security groups.']]}]},
+wire:{name:'Messages',cards:[
+{s:'RequestTaskArgs',k:'rpc.go',f:[
+['WorkerID','string','hostname-pid-random, chosen once by the worker. Unique across machines and coordinator restarts.','newWorkerID','RequestTask',''],
+['Addr','string','The worker\'s file server, host:port as actually bound.','Worker','RequestTask','']]},
+{s:'RequestTaskReply',k:'rpc.go',f:[
+['Type','TaskType','WaitTask (0), MapTask, ReduceTask or ExitTask. WaitTask is the zero value, so an unfilled reply means "ask again".','RequestTask','Worker',''],
+['TaskID','int','Map X or reduce Y.','RequestTask','doMap, doReduce',''],
+['FileName','string','Map only: the input name for mapf.','RequestTask','doMap',''],
+['NReduce','int','How many mr-X-Y files a map writes.','RequestTask','doMap','R for the partition function (§4.1).'],
+['NMap','int','How many mr-X-Y files a reduce reads.','RequestTask','doReduce',''],
+['Attempt','int','The attempt number to quote in every report.','RequestTask','reportTask, progressArgs',''],
+['Content','[]byte','Map only: the input bytes.','RequestTask','doMap',''],
+['MapAddrs','[]string','Reduce only: MapAddrs[X] serves mr-X-Y.','RequestTask','fetchOrLocal','The master forwards intermediate locations to reducers (§3.1, §3.2).']]},
+{s:'ReportTaskArgs',k:'rpc.go',f:[
+['WorkerID','string','Who finished.','reportTask','ReportTask',''],
+['Addr','string','Map: where the reporter serves the output. Taken from the report, not from workers, because a restarted coordinator may never have seen this worker.','reportTask','ReportTask',''],
+['Type / TaskID','TaskType / int','Which task. Map 3 and reduce 3 are different tasks.','reportTask','ReportTask',''],
+['Attempt','int','Which attempt finished; used to time it.','reportTask','finish',''],
+['Output','[]byte','Reduce: the bytes of mr-out-Y, stored by the coordinator before the task counts as done.','Worker','reportReduce','Reduce output written atomically to its final place (§3.3).']]},
+{s:'ReportFetchFailureArgs',k:'rpc.go',f:[
+['ReduceID / Attempt','int / int','Which reduce attempt gave up. A stale attempt changes nothing.','reportFetchFailure','ReportFetchFailure',''],
+['MapID','int','The map whose output could not be fetched.','reportFetchFailure','ReportFetchFailure',''],
+['Addr','string','Where the reducer tried. Maps are reset only if it is still that map\'s holder; an empty Addr never resets.','reportFetchFailure','ReportFetchFailure','Completed maps of a failed machine are re-executed (§3.3); we learn of the failure from the reducer.']]},
+{s:'ReportProgressArgs',k:'rpc.go',f:[
+['WorkerID / Type / TaskID / Attempt','…','Identify the run being reported.','progressArgs','ReportTaskProgress',''],
+['Progress','float64','0 to 1: map 0 while mapf runs, 0.5 after, up to 1 while writing; reduce thirds for fetch, sort, reduce.','progressReporter','ReportTaskProgress','LATE\'s progress score.']]},
+{s:'FetchIntermediateArgs / Reply',k:'rpc.go',f:[
+['MapID / ReduceID','int / int','Names mr-MapID-ReduceID on the serving worker.','fetchIntermediate','fileServer.FetchIntermediate','Reducers read intermediate data from map workers by RPC (§3.1, step 5).'],
+['Data','[]byte','The file\'s bytes; a missing file comes back as an error.','fileServer.FetchIntermediate','fetchOrLocal','']]}]},
+disk:{name:'On disk',cards:[
+{s:'savedState',k:'state.go',wide:true,c:2,f:[
+['Version','int','1. A file with another version is ignored.','snapshot','mismatch',''],
+['Files','[]string','Input names in map order: must match to continue.','snapshot','mismatch',''],
+['NReduce','int','Must match to continue.','snapshot','mismatch',''],
+['Maps / Reduces','[]savedTask','One entry per task.','snapshot','restoreState','A checkpoint of the master\'s data structures (§3.3). The paper suggests periodic checkpoints; we write one before every reply.']]},
+{s:'savedTask',k:'state.go',f:[
+['State','int','0 idle, 1 in progress, 2 done.','saveTask','restoreTask, mismatch',''],
+['Attempt','int','The attempt counter.','saveTask','restoreTask',''],
+['Run','*savedRun','In progress only: worker and attempt of the current run.','saveTask','restoreTask',''],
+['Addr','string','Done maps only: the holder.','saveTask','restoreTask','']]},
+{s:'savedRun',k:'state.go',f:[
+['Worker','string','WorkerID of the current run.','saveTask','restoreTask',''],
+['Attempt','int','Its attempt number.','saveTask','restoreTask','']]},
+{s:'Files on disk',k:'everywhere',wide:true,c:2,f:[
+['mr-X-Y','JSON lines','Map X\'s pairs for reduce Y, in the worker\'s MR_DATA_DIR; one per bucket, empty ones included.','doMap','fileServer, fetchOrLocal','Intermediate regions on the map worker\'s local disk (§3.1, step 4).'],
+['mr-out-Y','text','"key value" lines; written by the reducer, then by the coordinator from the report.','doReduce, writeOutput','test-mr.sh, you','The R output files (§3.1, step 6).'],
+['mr-tmp-*','temp','A file being written, renamed when complete. Never matches mr-out*.','doMap, doReduce, writeOutput','—','Atomic commit by rename (§3.3).'],
+['mr-coordinator-state.json','JSON','The saved state; removed when Done() returns true.','persist','restoreState','Master checkpoint (§3.3).']]}]},
+worker:{name:'Worker',cards:[
+{s:'Worker loop locals',k:'worker.go',wide:true,c:2,f:[
+['workerID','string','Chosen once; every request and report carries it.','newWorkerID','RequestTask, reports',''],
+['addr','string','The file server address actually bound (never port 0).','Worker','RequestTask, reportTask',''],
+['dir','string','MR_DATA_DIR: where this worker writes mr-X-Y and mr-out-Y. Must start empty.','Worker','doMap, doReduce, fetchOrLocal','The map worker\'s local disk.'],
+['slow','time.Duration','MR_SLOW: sleep once per task to act as a straggler.','slowdown','slowAt','A straggler, the reason for backup tasks (§3.6).']]},
+{s:'progressReporter',k:'worker.go',f:[
+['mu','sync.Mutex','Guards value between the task and the reporting goroutine.','—','set, goroutine',''],
+['value','float64','Latest progress; the next tick sends it.','set','goroutine',''],
+['quit','chan struct{}','Closed by stop() to end the goroutine.','stop','goroutine',''],
+['done','chan struct{}','Closed by the goroutine on exit; stop() waits on it, so no progress report follows the task\'s own report.','goroutine','stop','']]},
+{s:'fetchError',k:'worker.go',f:[
+['mapID','int','The map that could not be fetched.','fetchWithRetry','Worker loop',''],
+['addr','string','Where it was tried; goes into ReportFetchFailure.','fetchWithRetry','Worker loop',''],
+['err','error','The last try\'s error; Unwrap exposes it, so errors.Is can see ECONNREFUSED.','fetchWithRetry','Error, Unwrap','']]},
+{s:'KeyValue',k:'worker.go',f:[
+['Key / Value','string / string','One intermediate pair. ByKey sorts them for the reduce side.','mapf','doMap, doReduce','The intermediate key/value pairs (§2).']]}]}
+};
+
+const F={
+map:{name:'A map task',rows:[
+['W','Worker()','Reads MR_DATA_DIR, MR_WORKER_ADDR, MR_VERBOSE, MR_SLOW; newWorkerID; startFileServer; checkAdvertised.'],
+['>','RequestTask','{WorkerID, Addr} through callRetry → callOnce → rpc.DialHTTP'],
+['C','RequestTask','Locks c.mu, records workers[id].addr. jobDone? ExitTask. mapsDone < len? map phase.'],
+['C','pickTask','First an idle task: inProgress, attempt++, current = run{worker, attempt, now}. Else a task silent for 10 s (lastHeard). Else speculative().'],
+['C','persist()','logAssign, then snapshot → writeDurably. The deferred unlock follows.'],
+['<','MapTask','{TaskID, FileName, Content, NReduce, NMap, Attempt}'],
+['W','startProgressReporter','Starts the goroutine that sends the latest value every second.'],
+['W','doMap','mapf(FileName, Content); setProgress(0.5); slowAt may sleep here.'],
+['>','ReportTaskProgress','From the progress goroutine, every second, best effort (callOnce).'],
+['C','ReportTaskProgress','runOf(attempt) and the worker must match; stores progress and lastReportTime.'],
+['W','doMap (cont.)','NReduce temp files; each pair to bucket ihash(key) % NReduce; close and rename to mr-X-Y.'],
+['W','p.stop()','Ends the goroutine and waits for it.'],
+['>','ReportTask','{Map, TaskID, Attempt, Addr} through callRetry'],
+['C','ReportTask','If not done: done, addr = report.Addr, mapsDone++, finish (duration, drop backup), persist. Else ignored.'],
+['W','loop','Back to RequestTask.']]},
+reduce:{name:'A reduce task',rows:[
+['>','RequestTask','The same request as for a map.'],
+['C','RequestTask','mapsDone == len(mapTasks): reduce phase. pickTask over reduceTasks; MapAddrs[x] = mapTasks[x].addr; persist.'],
+['<','ReduceTask','{TaskID, NMap, Attempt, MapAddrs}'],
+['W','doReduce','For each x: fetch(x, y) → fetchOrLocal.'],
+['>','FetchIntermediate','To the worker at MapAddrs[x]: fetchIntermediate, 1 s dial, 10 s deadline; fetchWithRetry tries 3 times, not after ECONNREFUSED.'],
+['F','fileServer.FetchIntermediate','On the other worker: reads mr-x-y from its dir.'],
+['W','fetchOrLocal','On failure: the local mr-x-y if present, else a *fetchError.'],
+['W','doReduce (cont.)','decodeIntermediate; sort.Sort(ByKey); for each run of equal keys reducef; write to a temp file; rename to mr-out-Y.'],
+['>','ReportTask','{Reduce, TaskID, Attempt, Output = bytes of mr-out-Y}'],
+['C','reportReduce','Lock: invalid or done? return. Unlock. writeOutput (temp + rename in outDir). Lock: done, reducesDone++, finish, persist.'],
+['W','on fetchError','Instead of reporting done:'],
+['>','ReportFetchFailure','{ReduceID, Attempt, MapID, Addr} through callRetry'],
+['C','ReportFetchFailure','Stale? ignore. Else defer persist; free the reduce (or drop/promote the backup); if Addr is still the holder, every map done at Addr → idle, addr = "", mapsDone--; resets++.']]},
+life:{name:'Start, end, outage',rows:[
+['C','main (mrcoordinator.go)','MakeCoordinator(os.Args[1:], 10), then Done() every second, then sleep 1 s and exit.'],
+['C','MakeCoordinator','newCoordinator (no I/O); loadInputs; statePath = outDir/mr-coordinator-state.json; restoreState; server().'],
+['C','server()','rpc.Register, rpc.HandleHTTP, listen on coordinatorAddr() (TCP or UNIX socket), go http.Serve.'],
+['C','Done()','jobDone()? start doneSince; after exitGrace: finished = true, removeState(), return true.'],
+['>','RequestTask','Idle workers keep asking every 500 ms during the grace.'],
+['<','ExitTask','jobDone() is true. The worker returns from Worker(); mrworker exits.'],
+['W','callRetry','If the dial fails: retry every 500 ms; after 30 s return errUnreachable. A handler error (rpc.ServerError) is returned at once. The reply is zeroed before each try.'],
+['W','giveUp()','Logs "coordinator unreachable for 30 s, giving up"; Worker() returns.'],
+['C','restoreState','On restart: removes temp leftovers; mismatch? fresh start. Else restoreTask for each entry; logs "continuing the job".']]}
+};
+
+const T=[
+['Master and workers','Coordinator process; Worker() processes','Workers ask for work (pull); the paper\'s master assigns to idle workers (push, §3.1).'],
+['M map tasks over input splits','mapTasks: one per input file','Splits are whole files, sent in the reply (Content) instead of read near the data (§3.4).'],
+['Partitioning hash(key) mod R','ihash(key) % NReduce in doMap','Same idea (§4.1).'],
+['Intermediate data on local disk','mr-X-Y in MR_DATA_DIR, served by the worker\'s file server','Same (§3.1 step 4). Fetching uses net/rpc on a separate rpc.Server.'],
+['Sort and group by key','sort.Sort(ByKey) and the equal-key loop in doReduce','Same (§3.1 step 5); everything fits in memory, so no external sort.'],
+['Master data structures','task {state, current, backup, attempt, addr}, run','Same three states and worker identity (§3.2), plus attempt numbers and progress.'],
+['Detecting worker failure','lastReportTime refreshed by progress reports; checked lazily in pickTask','The paper\'s master pings workers (§3.3). We do not watch workers: a task silent for 10 s is reissued when someone asks.'],
+['Re-executing completed maps','ReportFetchFailure resets every map held at the lost address','The paper re-executes them as soon as the worker is known dead. We wait until a reducer actually fails to fetch, which also covers a live but unreachable worker.'],
+['Completed reduces are not re-executed','mr-out-Y stored on the coordinator before the task is done','The paper relies on a global file system (§3.3); we copy the output to the coordinator.'],
+['Atomic commit','temp file + rename in doMap, doReduce, writeOutput, writeDurably','Same mechanism (§3.3, semantics in the presence of failures).'],
+['Determinism makes duplicates harmless','first report wins in ReportTask and reportReduce','Same argument (§3.3).'],
+['Master failure','persist before every reply; restoreState on restart','The paper\'s implementation aborts the job and only suggests periodic checkpoints (§3.3). We checkpoint every change, so nothing a worker saw is lost.'],
+['Backup tasks','speculative(): backup run beside the original, first report wins','The paper backs up all remaining tasks near the end (§3.6). We follow LATE: copy only tasks slower than the completed ones, longest time left first, capped at 2.'],
+['Combiner, locality, counters','not implemented','Not required by the assignment (§4.3, §3.4, §4.9).']];
+
+const P=[
+['15 min','main/mrsequential.go, mrapps/wc.go','The whole algorithm in one process: read, map, sort, group, reduce, write. Every later step is this, split across machines.','What does reducef receive, and in what order are keys processed?'],
+['10 min','rpc.go','TaskType and why WaitTask is 0; the four coordinator RPCs and their fields; coordinatorAddr() for UNIX socket vs TCP.','Why must the zero value of TaskType mean "wait"?'],
+['20 min','coordinator.go: the types, newCoordinator, loadInputs, MakeCoordinator','taskState, task, run, durations, the Coordinator fields (use the explorer above). Note what newCoordinator does not do: no I/O, no server.','Which fields change when a task is handed out?'],
+['20 min','coordinator.go: RequestTask, pickTask (skip speculative for now), jobDone, Done','The scheduler: phase from mapsDone, then idle task, then late task. Lazy timeouts. The exit grace.','Why is a dead worker\'s task reassigned only when another worker asks?'],
+['15 min','coordinator.go: ReportTask, reportReduce, writeOutput, finish','First report wins; why reportReduce releases the lock; why the output is written before the task is done.','What happens if two attempts of reduce 3 report at the same time?'],
+['25 min','worker.go: Worker, doMap, doReduce, decodeIntermediate','The loop and the two task functions; compare them line by line with mrsequential.go. Temp files and renames.','Why are all NReduce files created even when empty?'],
+['20 min','worker.go: startFileServer, FetchIntermediate, fetchOrLocal, fetchWithRetry, checkAdvertised; coordinator.go: ReportFetchFailure','The 2.1 path: fetching from other workers, when to retry, the local fallback, and how the coordinator resets lost maps.','Why does an empty Addr never reset maps?'],
+['25 min','worker.go: progressReporter, slowAt; coordinator.go: ReportTaskProgress, lastHeard, runOf, speculative, timeLeft, backupsRunning','The 2.3 path: progress, the timeout from the last report, the threshold, LATE ordering, the cap, and how a backup is resolved.','Why can a stuck but live worker never time out, and what saves its task?'],
+['20 min','worker.go: callRetry, callOnce, zero, giveUp; state.go (all of it)','The 2.2 path: retrying calls, what is saved and when, writeDurably, restoreState and mismatch, removing the file after the grace.','Why is the state saved before the reply and not after?'],
+['15 min','coordinator_test.go, state_test.go, worker_test.go','Tests as documentation: the fake clock (c.now), newCoordinator without a server, t.TempDir. Read TestTimeoutReassignsTask, TestFetchFailureResetsHolderMaps, TestNoCopyForNormalSpread, TestPersistBeforeReply, TestCallRetryGivesUp.','How does a test make 10 s pass without sleeping?']];
+
+const $=id=>document.getElementById(id);
+let g='mem',sel=null;
+$('gtabs').innerHTML=Object.keys(G).map(k=>`<button type="button" data-g="${k}">${G[k].name}</button>`).join('');
+function cards(){
+  document.querySelectorAll('#gtabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.g===g));
+  $('cards').innerHTML=G[g].cards.map((c,ci)=>`<div class="sc${c.wide?' wide':''}"><h3>${c.s}<small>${c.k}</small></h3><div class="fl" style="--c:${c.c||1}">`+
+    c.f.map((f,fi)=>`<button type="button" class="f" data-c="${ci}" data-f="${fi}" aria-pressed="false">${f[0]}<span>${f[1]}</span></button>`).join('')+`</div></div>`).join('');
+  pick(0,0,false);
+}
+function pick(ci,fi,scroll){
+  const c=G[g].cards[ci],f=c.f[fi];sel=[ci,fi];
+  document.querySelectorAll('.f').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.c===ci&&+b.dataset.f===fi));
+  $('notes').innerHTML=`<div class="id">${c.s}.${f[0]}</div><div class="mono" style="color:var(--muted)">${f[1]} · ${c.k}</div><p style="margin:0">${f[2]}</p>`+
+    `<dl><div><dt>Written by</dt><dd><code>${f[3]}</code></dd></div><div><dt>Read by</dt><dd><code>${f[4]}</code></dd></div></dl>`+
+    (f[5]?`<div class="theory"><dt style="font-size:13px;font-weight:600;color:var(--muted)">In the theory</dt><p style="margin:4px 0 0">${f[5]}</p></div>`:'');
+  if(scroll&&innerWidth<900)$('notes').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'nearest'});
+}
+$('gtabs').addEventListener('click',e=>{const b=e.target.closest('button');if(b){g=b.dataset.g;cards()}});
+$('cards').addEventListener('click',e=>{const b=e.target.closest('.f');if(b)pick(+b.dataset.c,+b.dataset.f,true)});
+cards();
+
+let fl='map';
+$('ftabs').innerHTML=Object.keys(F).map(k=>`<button type="button" data-k="${k}">${F[k].name}</button>`).join('');
+const AR=(dir)=>`<svg viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true"><line x1="${dir>0?2:12}" y1="7" x2="${dir>0?88:98}" y2="7"/><path d="${dir>0?'M86 1 L99 7 L86 13Z':'M14 1 L1 7 L14 13Z'}"/></svg>`;
+function lanes(){
+  document.querySelectorAll('#ftabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===fl));
+  let h='<div class="lh">Worker</div><div class="lh mid">network</div><div class="lh">Coordinator (or the other worker)</div>';
+  for(const [w,n,d] of F[fl].rows){
+    const cell=`<b>${n}</b>${d}`;
+    if(w==='W')h+=`<div class="cell on">${cell}</div><div class="arrow"></div><div class="cell"></div>`;
+    else if(w==='C'||w==='F')h+=`<div class="cell"></div><div class="arrow"></div><div class="cell on">${w==='F'?'<b>other worker</b>':''}${cell}</div>`;
+    else h+=`<div class="cell" style="text-align:right">${w==='>'?d:''}</div><div class="arrow"><i>${n}</i>${AR(w==='>'?1:-1)}</div><div class="cell">${w==='<'?d:''}</div>`;
+  }
+  $('lanes').innerHTML=h;
+}
+$('ftabs').addEventListener('click',e=>{const b=e.target.closest('button');if(b){fl=b.dataset.k;lanes()}});
+lanes();
+
+$('th').innerHTML=T.map(r=>`<tr><td>${r[0]}</td><td><code>${r[1]}</code></td><td>${r[2]}</td></tr>`).join('');
+
+let done={};try{done=JSON.parse(localStorage.getItem('study-steps')||'{}')}catch(e){}
+$('steps').innerHTML=P.map((s,i)=>`<div class="step"><div class="n">${i}<small>${s[0]}</small></div><div><h3 class="mono" style="font-family:'JetBrains Mono',monospace;font-size:15px;letter-spacing:0">${s[1]}</h3><p style="margin-top:6px">${s[2]}</p></div><div class="check"><b>Check</b>${s[3]}<label><input type="checkbox" id="st${i}" data-i="${i}"${done[i]?' checked':''}> I can answer this</label></div></div>`).join('');
+function prog(){const n=P.filter((_,i)=>done[i]).length;$('pbar').style.width=(100*n/P.length)+'%';$('ptxt').textContent=`${n} of ${P.length} steps done`}
+$('steps').addEventListener('change',e=>{const i=e.target.dataset.i;if(i===undefined)return;done[i]=e.target.checked;try{localStorage.setItem('study-steps',JSON.stringify(done))}catch(_){}prog()});
+prog();
+}
+</script>
+</body>
+</html>

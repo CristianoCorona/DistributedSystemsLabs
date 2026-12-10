@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 2 code tour</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a technical reference for a live demo, read by three students
+   IDEA a cluster operator's runbook: the system drawn as boxes and wires, stepped through event by event
+   PICTURE the coordinator, its disk and three workers; each step lights the RPC that happens and marks dead or slow nodes
+   COLOUR ice #dff1f7 ground, ink #06222e, hot pink #ff2e7e for the active wire and failures; night #06222e
+   TYPE Space Grotesk 700 for headings, Inter for text, JetBrains Mono for code and logs
+   LAYOUT laptop: title band, then diagram left (60%) and step panel right; phone: title, diagram, panel, controls */
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#dff1f7);--card:light-dark(#ffffff,#0b3242);--line:light-dark(#9cc3d1,#2d5a6b);--muted:light-dark(#3d5c68,#a9cbd6);--hot:#ff2e7e;--hotink:light-dark(#c8105a,#ff6fa5)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",system-ui,sans-serif;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(32px,5vw,50px);text-wrap:balance}
+h2{font-size:clamp(24px,3vw,32px);margin-bottom:14px;text-wrap:balance}
+h3{font-size:19px}
+p{margin:0 0 10px;max-width:70ch}
+code,pre,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13.5px}
+code{overflow-wrap:anywhere}
+pre,.scroll{overflow-x:auto}
+a{color:var(--hotink)}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{padding-bottom:20px}
+.lede{font-size:17px;color:var(--muted);margin-top:12px}
+.facts{display:flex;flex-wrap:wrap;gap:8px 26px;margin-top:16px}
+.facts b{font-family:"Space Grotesk",system-ui,sans-serif;font-size:26px;display:block;line-height:1}
+.facts span{font-size:13px;color:var(--muted)}
+nav.scroll{display:flex;gap:6px;margin-top:20px;padding-bottom:4px}
+nav a{flex:none;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:6px 14px;font-size:14px}
+nav a:hover{border-color:var(--hot)}
+.tour{background:var(--card);border-block:1px solid var(--line)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.tabs button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.tabs button:focus-visible,.ctl button:focus-visible,summary:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.stage{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:24px;align-items:stretch}
+.fig{position:relative;min-height:400px;background:var(--bg);border-radius:14px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.panel{display:flex;flex-direction:column;gap:10px}
+.count{font-size:13px;color:var(--muted)}
+.panel h3{font-size:24px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-family:"JetBrains Mono",monospace;font-size:12.5px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 8px}
+.log{background:#06222e;color:#dff1f7;border-radius:8px;padding:10px 12px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;border-left:3px solid var(--hot)}
+.ctl{display:flex;gap:8px;margin-top:auto;padding-top:8px}
+.ctl button{font:600 15px Inter,sans-serif;min-height:44px;min-width:110px;border-radius:10px;border:1px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer}
+.ctl button.next{background:var(--hot);border-color:var(--hot);color:#fff}
+.ctl button:disabled{opacity:.35;cursor:default}
+.dots{display:flex;gap:5px;align-items:center;margin-left:auto}
+.dots i{width:8px;height:8px;border-radius:50%;background:var(--line)}
+.dots i.on{background:var(--hot)}
+svg text{font-family:Inter,sans-serif;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.node rect{fill:var(--card);stroke:var(--ink);stroke-width:1.5}
+.node .t{font:700 14px "Space Grotesk",sans-serif;fill:var(--ink);stroke:var(--card)}
+.node .s{font-size:12px;fill:var(--muted);stroke:var(--card)}
+.node.dead rect{stroke:var(--hot);stroke-dasharray:5 4}
+.node.dead{opacity:.6}
+.node.idle{opacity:.35}
+.edge{fill:none;stroke:var(--line);stroke-width:1.5}
+.edge.on{stroke:var(--hot);stroke-width:3}
+.pill{font-size:12px;font-weight:600;fill:var(--hotink);stroke:none}
+.pillbox{fill:var(--card);stroke:var(--hot);stroke-width:1.2}
+.cross{stroke:var(--hot);stroke-width:3}
+.badge{fill:var(--hot)}
+.badget{font-size:11px;font-weight:600;fill:#fff;stroke:none}
+.tok{fill:var(--hot)}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;vertical-align:top;padding:9px 10px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--muted);font-weight:600}
+td.part{font-family:"Space Grotesk",system-ui,sans-serif;font-weight:700;white-space:nowrap}
+td code{font-size:13px}
+.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 40px}
+.inv{border-top:2px solid var(--ink);padding-top:10px}
+.inv h3{margin-bottom:6px}
+.inv p{color:var(--muted);margin:0}
+.num{white-space:nowrap;font-variant-numeric:tabular-nums}
+details{border-top:1px solid var(--line);padding:4px 0}
+summary{cursor:pointer;font-weight:600;padding:10px 0;min-height:44px;list-style-position:outside}
+details p{color:var(--muted)}
+.qs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 40px}
+.limits li{margin-bottom:8px;max-width:75ch}
+footer{font-size:13px;color:var(--muted)}
+@media(max-width:900px){.stage{grid-template-columns:minmax(0,1fr)}.fig{min-height:340px}.cols,.qs{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:6.5em;margin-inline-start:-7em;color:var(--muted);font-size:12px}.stack td:empty{display:none}.ctl button{min-width:0;flex:1}.dots{display:none}}
+@media(prefers-reduced-motion:reduce){.tok{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <h1>Lab 2 code tour: one coordinator, one lock, one answer to each failure</h1>
+  <p class="lede">How the MapReduce code runs a job and survives a dead worker, a slow worker and a dead coordinator: which function does what, what to say about it, and which test proves it. Written for the demo on 2 December, on branch <code>Lab02-2.2-fix</code> (basic part, 2.1, 2.2 and 2.3).</p>
+  <div class="facts">
+    <div><b>4</b><span>files in src/mr</span></div>
+    <div><b>73</b><span>unit tests</span></div>
+    <div><b>7 + 3</b><span>test-mr.sh and restart tests, all passing</span></div>
+    <div><b>1</b><span>mutex in the coordinator</span></div>
+  </div>
+  <nav class="scroll" aria-label="Sections">
+    <a href="#tour">Scenarios</a><a href="#reqs">Requirements</a><a href="#inv">Invariants</a><a href="#knobs">Settings</a><a href="#qa">Questions</a><a href="#limits">Limits</a>
+  </nav>
+</div></header>
+
+<section class="band tour" id="tour"><div class="wrap">
+  <h2>Follow a run, event by event</h2>
+  <div class="tabs" role="group" aria-label="Scenario" id="tabs"></div>
+  <div class="stage">
+    <div class="fig" id="fig"><svg id="svg" role="img" aria-label="Coordinator, its disk and three workers, with the active call highlighted"></svg></div>
+    <div class="panel" aria-live="polite">
+      <div class="count" id="count"></div>
+      <h3 id="st"></h3>
+      <div id="sd"></div>
+      <div class="chips" id="sc"></div>
+      <pre class="log" id="sl" hidden></pre>
+      <div class="ctl">
+        <button id="prev" type="button">Previous</button>
+        <button id="next" type="button" class="next">Next</button>
+        <div class="dots" id="dots"></div>
+      </div>
+    </div>
+  </div>
+  <p class="count" style="margin-top:12px">Arrow keys step through. Log lines are the real formats; with <code>MR_VERBOSE=1</code> the coordinator logs assignments, fetch failures and resets, and workers log retries and fallbacks.</p>
+</div></section>
+
+<section class="band" id="reqs"><div class="wrap">
+  <h2>Every requirement points at a function and a test</h2>
+  <table class="stack">
+    <thead><tr><th>Part</th><th>Requirement</th><th>Where</th><th>Proved by</th></tr></thead>
+    <tbody id="rq"></tbody>
+  </table>
+</div></section>
+
+<section class="band" id="inv" style="background:var(--card);border-block:1px solid var(--line)"><div class="wrap">
+  <h2>Invariants worth saying out loud</h2>
+  <div class="cols" id="iv"></div>
+</div></section>
+
+<section class="band" id="knobs"><div class="wrap">
+  <h2>Every timing is a named constant, every switch an environment variable</h2>
+  <div class="cols">
+    <div><table class="stack">
+      <thead><tr><th>Constant</th><th>Value</th><th>Why that value</th></tr></thead>
+      <tbody id="kc"></tbody>
+    </table></div>
+    <div><table class="stack">
+      <thead><tr><th>Variable</th><th>Read by</th><th>Effect</th></tr></thead>
+      <tbody id="ke"></tbody>
+    </table></div>
+  </div>
+</div></section>
+
+<section class="band" id="qa" style="background:var(--card);border-block:1px solid var(--line)"><div class="wrap">
+  <h2>Questions the TAs are likely to ask</h2>
+  <p class="count">Answer each aloud before opening it.</p>
+  <div class="qs" id="qq"></div>
+</div></section>
+
+<section class="band" id="limits"><div class="wrap">
+  <h2>Known limits, said before anyone finds them</h2>
+  <ul class="limits">
+    <li><b>A live but stuck worker never times out.</b> The timeout counts from the last progress report, and its reporter keeps running. Only speculation recovers it, which needs one completed task of the same type and a free slot under the cap of 2.</li>
+    <li><b>A slow worker keeps receiving tasks.</b> Nothing excludes it; speculation copies each slow task instead.</li>
+    <li><b>Calls to the coordinator dial without a timeout</b> (<code>rpc.DialHTTP</code>). A killed process refuses at once, which is the demo case; a crashed host or a partition can block a call for the OS TCP timeout.</li>
+    <li><b>Only the state file is fsynced.</b> <code>mr-X-Y</code> and <code>mr-out-Y</code> are renamed, not fsynced: they survive a process crash, not a power loss.</li>
+    <li><b>Dead tasks are reassigned lazily</b>, when a worker asks. If every worker is dead, the job waits for a new one.</li>
+    <li><b>A restart must use the same command from the same directory</b>, or the state file is not found (or does not match) and the job starts over.</li>
+  </ul>
+  <footer>Functions are named rather than given line numbers, so the guide stays valid after small edits. Checked against the archive of 1 December 2026.</footer>
+</div></section>
+
+<script>
+{
+const S={
+normal:{name:'Normal run',steps:[
+{t:'The coordinator starts',c:'maps 0/8 · reduces 0/10',e:[['C','D','restoreState: no file']],
+d:'<p><code>MakeCoordinator</code> builds the task table (<code>newCoordinator</code>, no I/O), reads every input file once (<code>loadInputs</code>) and looks for a state file (<code>restoreState</code>: none, so a new job). <code>server()</code> then listens on the UNIX socket, or on TCP at <code>MR_COORDINATOR</code>.</p>',
+k:['coordinator.go · MakeCoordinator','coordinator.go · loadInputs','state.go · restoreState','coordinator.go · server']},
+{t:'A worker asks for work',c:'maps 0/8 · reduces 0/10',e:[['W1','C','RequestTask']],s:{W1:'map 0'},
+d:'<p>The worker picks its ID (host-pid-random), starts its file server on <code>MR_WORKER_ADDR</code> and loops on <code>RequestTask</code> through <code>callRetry</code>. <code>pickTask</code> takes an idle map, increments its attempt counter and records who runs it and when. <code>persist()</code> saves that before the reply, which carries the input file\'s contents.</p>',
+k:['worker.go · Worker','coordinator.go · RequestTask','coordinator.go · pickTask','state.go · persist'],
+l:'coordinator: MapTask 0 attempt 1 -> worker ip-172-31-30-249-4121-9f2a10c3'},
+{t:'Map runs and reports its progress',c:'maps 0/8 · reduces 0/10',e:[['W1','C','ReportTaskProgress']],s:{W1:'map 0 · 50%'},
+d:'<p><code>doMap</code> calls <code>mapf</code> on the received contents, then writes the <code>NReduce</code> files <code>mr-X-Y</code> through temp files and renames. A goroutine sends the latest progress every second: 0 while <code>mapf</code> runs, 0.5 when it returns, up to 1 while writing. The coordinator stores it in the attempt and refreshes <code>lastReportTime</code>.</p>',
+k:['worker.go · doMap','worker.go · startProgressReporter','coordinator.go · ReportTaskProgress']},
+{t:'Map reported, after the last rename',c:'maps 1/8 · reduces 0/10',e:[['W1','C','ReportTask(Map, Addr)']],
+d:'<p>The first report marks the task done, stores the reporter\'s <code>Addr</code> as the place to fetch <code>mr-0-*</code>, records the duration for the speculation rule (<code>finish</code>) and persists. A later duplicate changes nothing and writes nothing.</p>',
+k:['coordinator.go · ReportTask','coordinator.go · finish']},
+{t:'Reducers fetch from the map holders',c:'maps 8/8 · reduces 0/10',e:[['C','W2','ReduceTask + MapAddrs'],['W2','W1','FetchIntermediate']],s:{W2:'reduce 0'},
+d:'<p>Reduces are handed out only once every map is done; the reply lists <code>MapAddrs[X]</code>. The reducer fetches <code>mr-X-Y</code> from each holder\'s file server (3 tries, 1 s to connect, 10 s per call), uses a local copy only if the fetch fails, sorts, and calls <code>reducef</code> once per key into <code>mr-out-Y</code> (temp file and rename).</p>',
+k:['worker.go · doReduce','worker.go · fetchOrLocal','worker.go · fetchWithRetry','worker.go · FetchIntermediate']},
+{t:'The output lands on the coordinator',c:'maps 8/8 · reduces 1/10',e:[['W2','C','ReportTask(Reduce, Output)'],['C','D','mr-out-0, state']],
+d:'<p><code>reportReduce</code> checks the task under the lock, releases it, writes <code>mr-out-Y</code> outside the lock (temp and rename), then takes the lock again to mark it done and persist. So a done reduce always has its output on the coordinator\'s disk.</p>',
+k:['coordinator.go · reportReduce','coordinator.go · writeOutput']},
+{t:'The job ends',c:'maps 8/8 · reduces 10/10',e:[['C','W1','ExitTask'],['C','W2','ExitTask']],
+d:'<p><code>jobDone()</code> holds once every reduce is done. <code>Done()</code> still answers false for <code>exitGrace</code> (2 s), so idle workers, asking every 500 ms, receive <code>ExitTask</code>. Then it removes the state file and <code>mrcoordinator</code> exits. A worker exits normally only on <code>ExitTask</code>.</p>',
+k:['coordinator.go · Done','coordinator.go · jobDone','state.go · removeState']}]},
+worker:{name:'Worker killed (2.1)',steps:[
+{t:'Map outputs live on two workers',c:'maps 8/8 · reduces 0/10',e:[],s:{W1:'holds maps 0–3',W2:'holds maps 4–7'},i:['W3'],
+d:'<p>Maps 0–3 were reported by W1, maps 4–7 by W2, and <code>task.addr</code> records each holder. W2\'s intermediate files exist only in W2\'s <code>MR_DATA_DIR</code>.</p>',
+k:['coordinator.go · ReportTask']},
+{t:'kill -9 on W2',c:'maps 8/8 · reduces 0/10',e:[],x:['W2'],i:['W3'],s:{W1:'holds maps 0–3'},
+d:'<p>Its file server dies with it, and nothing tells the coordinator: there is no heartbeat. A task W2 was still running is recovered by the timeout, because its progress reports stopped: <code>pickTask</code> reassigns a task neither of whose attempts has been heard from for 10 s (<code>lastHeard</code>).</p>',
+k:['coordinator.go · pickTask','coordinator.go · lastHeard']},
+{t:'The fetch fails',c:'maps 8/8 · reduces 0/10',e:[['W1','W2','FetchIntermediate fails']],x:['W2'],i:['W3'],s:{W1:'reduce 0'},
+d:'<p>W1 runs reduce 0 and dials <code>MapAddrs[4]</code>. A refused connection is not retried, since nobody listens there. W1 has no local <code>mr-4-0</code>, so <code>fetchOrLocal</code> returns a <code>fetchError</code> and the worker drops the task without reporting it done.</p>',
+k:['worker.go · fetchWithRetry','worker.go · fetchOrLocal'],
+l:'reduce task 0 failed: fetching mr-4-0: map 4 from "172.31.24.102:7001": dial tcp 172.31.24.102:7001: connect: connection refused'},
+{t:'The coordinator resets the lost maps',c:'maps 4/8 · reduces 0/10',e:[['W1','C','ReportFetchFailure(map 4, addr)']],x:['W2'],i:['W3'],s:{W1:'drops reduce 0'},
+d:'<p>The report comes from the current attempt, so reduce 0 goes back to idle. Its <code>Addr</code> still matches map 4\'s holder, so every map done at that address goes back to idle with <code>addr</code> cleared, and W2\'s reset count grows. Persisted before the reply. A stale attempt or an address already cleared changes nothing.</p>',
+k:['coordinator.go · ReportFetchFailure'],
+l:'coordinator: reset 4 map tasks held at 172.31.24.102:7001'},
+{t:'Maps run again before any reduce',c:'maps 8/8 · reduces 0/10',e:[['C','W1','MapTask 4–7']],x:['W2'],i:['W3'],s:{W1:'re-runs maps 4–7'},
+d:'<p><code>mapsDone</code> is below 8, so <code>RequestTask</code> is back in the map phase and hands out no reduce until W1 has re-run maps 4–7. Then the reduces run with every address pointing at W1, and the output is identical to <code>mrsequential</code>.</p>',
+k:['coordinator.go · RequestTask']},
+{t:'Alive but unreachable is told apart',c:'maps 8/8 · reduces 0/10',e:[],i:['W3'],
+d:'<p>A dead worker gets no new maps, so if the same worker\'s maps are reset a second time it was alive but unreachable: the coordinator logs an error naming it and the security group. Earlier still, <code>checkAdvertised</code> refuses to start a worker that would advertise a loopback or <code>0.0.0.0</code> address to a remote coordinator.</p>',
+k:['coordinator.go · ReportFetchFailure','worker.go · checkAdvertised'],
+l:'coordinator: ERROR: the map output of worker … was lost twice, but the worker is still alive: reducers cannot reach it. Check that the security group …'}]},
+slow:{name:'Slow worker (2.3)',steps:[
+{t:'W3 is a straggler',c:'maps 5/8 · reduces 0/10',e:[['C','W3','MapTask 6']],w:['W3'],s:{W1:'map 5',W2:'map 7',W3:'map 6'},
+d:'<p>Started with <code>MR_SLOW=20s</code>, W3 sleeps 20 s in each task once <code>mapf</code> has returned (<code>slowAt</code> wraps the progress setter). Its reporter keeps sending, so the coordinator sees a live but slow worker, not a dead one.</p>',
+k:['worker.go · slowdown','worker.go · slowAt']},
+{t:'A live worker never times out',c:'maps 7/8 · reduces 0/10',e:[['W3','C','ReportTaskProgress 0.5']],w:['W3'],s:{W3:'map 6 · 50%'},
+d:'<p>The 10 s timeout counts from the last report of either attempt (<code>lastHeard</code>), so W3\'s map is never reassigned. With <code>MR_SPECULATE=0</code> the job simply waits the full 20 s for every task W3 holds.</p>',
+k:['coordinator.go · lastHeard','coordinator.go · ReportTaskProgress']},
+{t:'When is a task slow enough to copy?',c:'maps 7/8 · reduces 0/10',e:[],w:['W3'],s:{W3:'map 6 · 50%'},
+d:'<p><code>speculative()</code> copies a task only if a task of its type has completed, it has run longer than max(7 s, 2 × the mean, the longest completed), it has no backup yet and runs on another worker; at most 2 backups run at once. That floor keeps normal spread from being copied: job count maps take 2 to 5 s.</p>',
+k:['coordinator.go · speculative','coordinator.go · backupsRunning']},
+{t:'The backup',c:'maps 7/8 · reduces 0/10',e:[['C','W1','MapTask 6, attempt 2']],w:['W3'],s:{W1:'backup of map 6',W3:'map 6 · 50%'},
+d:'<p>W1 asks, nothing is idle or late, so it gets a backup: a second run with its own attempt number, worker and start time, beside the untouched original. Among candidates, LATE\'s (1 − p) / (p / elapsed) picks the longest time left. Persisted like any assignment.</p>',
+k:['coordinator.go · pickTask','coordinator.go · timeLeft'],
+l:'coordinator: MapTask 6 attempt 2 -> worker ip-172-31-30-249-4121-9f2a10c3 (speculative copy)'},
+{t:'The first report wins',c:'maps 8/8 · reduces 0/10',e:[['W1','C','ReportTask attempt 2']],w:['W3'],s:{W3:'still sleeping'},
+d:'<p>W1\'s copy reports first: the task is done with W1\'s <code>Addr</code>, and <code>finish</code> drops the backup. W3\'s report arrives later, finds the task done and changes nothing. Both produce the same bytes: map is deterministic and every write is a rename.</p>',
+k:['coordinator.go · ReportTask','coordinator.go · finish']},
+{t:'What it buys',c:'maps 8/8 · reduces 10/10',e:[],w:['W3'],
+d:'<p>wc with three workers and <code>MR_SLOW=20s</code> on one: about 14 s with speculation, about 45 s with <code>MR_SPECULATE=0</code>, same output. Job count with no slow worker: no copy in 8 runs. Speculation is on by default.</p>',
+k:['README.md · Demonstrating speculation']}]},
+coord:{name:'Coordinator killed (2.2)',steps:[
+{t:'Every change is on disk before its reply',c:'maps 3/8 · reduces 0/10',e:[['C','D','persist()']],s:{W1:'map 3',W2:'map 4'},
+d:'<p><code>persist()</code> writes a temp file, fsyncs it, renames it over <code>mr-coordinator-state.json</code> and fsyncs the directory, under <code>c.mu</code>: the one disk write allowed under the lock (a few KB, a few dozen times a job, and the lock keeps file order equal to change order). Saved: task states, attempt counters, current worker and attempt, done maps\' <code>Addr</code>. Not saved: times, progress, backups, statistics, the worker table.</p>',
+k:['state.go · persist','state.go · writeDurably','state.go · snapshot']},
+{t:'kill -9 on the coordinator',c:'down',e:[],x:['C'],s:{W1:'map 3',W2:'map 4'},
+d:'<p>The workers keep working. A finished task\'s report is retried every 500 ms by <code>callRetry</code>, and so is <code>RequestTask</code>; progress reports fail silently. An unreachable coordinator is never taken for "job done".</p>',
+k:['worker.go · callRetry','worker.go · callOnce'],
+l:'worker: coordinator unreachable (dial tcp 172.31.20.10:7777: connect: connection refused), retrying for up to 30s'},
+{t:'Restart: same command, same directory',c:'maps 3/8 · reduces 0/10',e:[['D','C','restoreState']],s:{W1:'retrying report',W2:'map 4'},
+d:'<p><code>MakeCoordinator</code> reloads the inputs, then <code>restoreState</code> checks version, input names and <code>NReduce</code>. Done tasks stay done with their <code>Addr</code>. In-progress tasks get their saved worker and attempt, with times set to now and marked restored, so they never feed the statistics. The done counters are recomputed.</p>',
+k:['state.go · restoreState','state.go · mismatch','state.go · restoreTask'],
+l:'coordinator: continuing the job from mr-coordinator-state.json: 3/8 maps, 0/10 reduces done'},
+{t:'Workers reconnect',c:'maps 4/8 · reduces 0/10',e:[['W1','C','ReportTask (retried)'],['W2','C','ReportTaskProgress']],s:{W1:'map 3 reported',W2:'map 4'},
+d:'<p>Pending reports land and are accepted whatever their attempt (first report wins), even for an assignment this coordinator never made. New attempts continue from the saved counter, so no attempt number is ever reused; that is why there is no incarnation counter.</p>',
+k:['coordinator.go · ReportTask','coordinator.go · runOf'],
+l:'worker: coordinator reachable again after 3.007s'},
+{t:'What the restart cannot see',c:'maps 4/8 · reduces 0/10',e:[],x:['W3'],
+d:'<p>A worker that died during the outage: its in-progress task is reissued 10 s after the restart, and its done maps are recovered by the fetch-failure path, as in the worker scenario. Backups are not saved; a copy still running may report and is accepted.</p>',
+k:['coordinator.go · pickTask','coordinator.go · ReportFetchFailure']},
+{t:'The end, and the edge cases',c:'maps 8/8 · reduces 10/10',e:[['C','W1','ExitTask'],['C','W2','ExitTask']],
+d:'<p><code>Done()</code> removes the state file only after the grace, so a crash during the grace restarts into "all done". A file left by another job is logged and ignored. If no coordinator comes back within 30 s, each worker logs that it gives up and exits.</p>',
+k:['coordinator.go · Done','worker.go · giveUp'],
+l:'worker: coordinator unreachable for 30 s, giving up'}]}
+};
+
+const RQ=[
+['Basic','Map tasks before reduce tasks','<code>RequestTask</code> (phase from <code>mapsDone</code>)','TestMapsAreAssignedFirst'],
+['Basic','Reassign a task not finished within 10 s','<code>pickTask</code>, <code>lastHeard</code>','TestTimeoutReassignsTask, crash test'],
+['Basic','Each task once when nothing fails','first report wins; speculation floor','TestConcurrentWorkersRunEachTaskOnce, job count test'],
+['Basic','Atomic output files','temp file + rename in <code>doMap</code>, <code>doReduce</code>, <code>writeOutput</code>','TestDoMapFailureKeepsOldOutput, TestDoReduceFailureKeepsOldOutput'],
+['Basic','Workers exit when the job is done','<code>ExitTask</code>, <code>Done</code> with <code>exitGrace</code>','TestDoneWaitsForGrace, early exit test'],
+['2.1','Coordinator and workers on different machines','<code>coordinatorAddr</code> (<code>MR_COORDINATOR</code>)','TestCoordinatorAddr, AWS run'],
+['2.1','Workers need no input files','<code>loadInputs</code>, <code>RequestTaskReply.Content</code>','TestLoadInputs, TestRequestTaskSendsContentAndMapAddrs'],
+['2.1','Intermediate files fetched from their worker','<code>startFileServer</code>, <code>FetchIntermediate</code>, <code>fetchWithRetry</code>','TestFetchIntermediateOverRPC, TestFetchWithRetryReportsFetchError'],
+['2.1','Job output on the coordinator','<code>ReportTaskArgs.Output</code>, <code>reportReduce</code>','TestReduceReportStoresOutput, TestReduceReportWriteFails'],
+['2.1','Lost map output is recomputed','<code>ReportFetchFailure</code>','TestFetchFailureResetsHolderMaps, TestFetchFailureStaleAttempt, TestFetchFailureEmptyAddr'],
+['2.1','Misconfigured network is reported','<code>checkAdvertised</code>, second-reset error','TestCheckAdvertised, TestSecondResetLogsError'],
+['2.2','Workers survive an outage','<code>callRetry</code>, <code>giveUp</code>','TestCallRetryWaitsForCoordinator, TestCallRetryGivesUp, TestCallRetryHandlerError, TestCallRetryZeroesReply'],
+['2.2','State saved before every reply','<code>persist</code>, <code>writeDurably</code>','TestPersistBeforeReply'],
+['2.2','A restarted coordinator continues','<code>restoreState</code>, <code>restoreTask</code>','TestStateRoundTrip, TestRestoredTasksContinue, TestRestoredAddrIsResetByFetchFailure, test-mr-restart.sh'],
+['2.2','Another job\'s file is ignored; finished file removed','<code>mismatch</code>, <code>Done</code>, <code>removeState</code>','TestStateMismatchStartsFresh, TestDoneRemovesStateAfterGrace'],
+['2.3','Workers report progress','<code>progressReporter</code>, <code>ReportTaskProgress</code>','TestProgressReporterIsPeriodic, TestTaskProgressStages, TestProgressReportUpdatesAttempt'],
+['2.3','A live slow worker is not declared dead','<code>lastHeard</code>','TestReportingTaskIsNotReassigned'],
+['2.3','Copy only real stragglers','<code>speculative</code>, <code>timeLeft</code>','TestNoCopyForNormalSpread, TestNoCopyEarlyInJob, TestThresholdTwiceMean, TestThresholdLongest, TestCopyPicksLongestTimeLeft, TestSpeculativeCap'],
+['2.3','Backups resolve cleanly','<code>runOf</code>, <code>finish</code>, promotion in <code>ReportFetchFailure</code>','TestFirstCompletionWins, TestBothAttemptsReport, TestFetchFailureOfOriginalPromotesBackup'],
+['2.3','Compare with and without speculation','<code>MR_SLOW</code>, <code>MR_SPECULATE</code>','TestSlowAt, TestSpeculateOff, TestSpeculateOnByDefault']];
+
+const IV=[
+['The coordinator decides; workers are interchangeable','A worker holds no coordinator state, only its files. Any worker can run any attempt, and a new worker can join at any time.'],
+['First report wins','Map and reduce are deterministic and every file is written by rename, so every attempt yields the same bytes and late duplicates are harmless.'],
+['Done means the output exists','A worker reports only after its last rename; a reduce is marked done only after mr-out-Y is on the coordinator\'s disk.'],
+['Nothing reaches a worker before it is on disk','Every assignment and state change is persisted before the reply, so attempt numbers stay unique across restarts.'],
+['One lock, short work under it','A single mutex guards the coordinator. The only disk write under it is persist(), on purpose; mr-out-Y is written outside it.'],
+['The zero reply means wait','WaitTask is TaskType 0, so a reply net/rpc never filled tells the worker to ask again, not to run map task 0.'],
+['Silence, not slowness, times a task out','The 10 s clock restarts at every progress report. Dead workers time out; slow ones are left to speculation.'],
+['Normal spread never causes a copy','A task must outlast 7 s, twice the mean and the longest completed task of its type before it is copied.'],
+['An empty address never resets maps','A reset clears task.addr to "", so an empty Addr in a report must match nothing.'],
+['The job is its reduce output','jobDone() looks only at reduces (maps only when there are none), so maps reset after the last reduce are never re-run.']];
+
+const KC=[
+['taskTimeout','10 s','set by the assignment'],
+['minSpeculateAfter','7 s','job count maps take 2–5 s; 2 s margin, under the timeout'],
+['speculativeCap','2','copies never crowd out real work'],
+['exitGrace','2 s','idle workers poll every 500 ms and must see ExitTask'],
+['coordinatorWait','30 s','time to restart a coordinator by hand'],
+['retryInterval','500 ms','same rhythm as waitInterval'],
+['progressInterval','1 s','well inside the 10 s timeout'],
+['fetch','3 tries, 1 s apart','a blip does not reset maps; 1 s connect, 10 s per call']];
+
+const KE=[
+['MR_COORDINATOR','both','host:port over TCP; unset: UNIX socket'],
+['MR_WORKER_ADDR','worker','where its file server listens; private IP on AWS'],
+['MR_DATA_DIR','worker','its mr-X-Y and mr-out-Y; must start empty'],
+['MR_VERBOSE','both','=1 logs assignments, fetch failures, resets, retries'],
+['MR_SPECULATE','coordinator','=0 turns speculation off'],
+['MR_SLOW','worker','e.g. 20s: sleep in each task, keep reporting']];
+
+const QA=[
+['How does the coordinator notice a dead worker?','It does not watch workers. When a worker asks for work, pickTask reassigns any task neither of whose attempts has reported for 10 s. Lazy detection needs no extra goroutine, and a task can only be reassigned to a worker that asks anyway.'],
+['What if a worker presumed dead reports later?','First report wins. Every attempt produces the same bytes, written by rename, so the late report changes nothing and no file is ever half written.'],
+['Why does a reducer fall back to a local file?','When the fetch fails and it ran that map itself, or the directory is shared as in test-mr.sh. Without it, the crash test re-ran so many maps that it took 89–141 s against the 120 s limit. The fetch is still tried first, so test-mr.sh exercises the network path.'],
+['Why is a refused connection not retried?','Nobody listens on that port: the worker is gone. Retrying would only delay the fetch-failure report. Other errors get 3 tries.'],
+['How do you tell a dead worker from a firewall problem?','A dead worker gets no new maps. If the same worker\'s maps are reset twice, it was alive but unreachable, and the coordinator logs an error pointing at the security group.'],
+['Why persist under the lock, against your own rule?','The file is a few KB, written a few dozen times per job. Writing under the lock keeps the order of writes equal to the order of changes; outside it, an older snapshot could overwrite a newer one.'],
+['What if the coordinator dies between persist and reply?','The worker\'s call fails and is retried against the restarted coordinator. A lost assignment times out after 10 s; a lost report is resent and either completes the task or finds it done.'],
+['Why fsync the directory too?','The rename is a change to the directory. Without the fsync, a host crash could lose the rename and leave the old state.'],
+['Why no incarnation counter?','Attempt numbers already continue from the saved counter, and every one is saved before it is handed out, so no number is reused across restarts.'],
+['How does a worker know the job is over?','Only from ExitTask. An unreachable coordinator might be restarting, so the worker retries for 30 s. The 2 s grace in Done() lets idle workers get ExitTask before the coordinator exits.'],
+['Why 7 s before a copy, not a fixed progress rate?','Map progress is 0 while mapf runs, so every map would look stuck. Comparing with completed tasks works, but the first ones to finish are the short ones; 7 s covers job count\'s 2–5 s maps with margin.'],
+['Why does the timeout count from the last report?','So a slow but live worker is not killed off and its work thrown away. The price: a stuck worker that keeps reporting never times out, and only speculation saves it.'],
+['How did you test it?','Unit tests with a fake clock (73), mutation testing to check they catch real bugs, test-mr.sh many times, Joon\'s restart script, and runs on two AWS instances with a worker killed.'],
+['What would you add with more time?','A dial timeout on coordinator calls, excluding a worker that is repeatedly slow, and fsync of mr-out-Y for host crashes.']];
+
+const $=id=>document.getElementById(id);
+$('rq').innerHTML=RQ.map(r=>`<tr><td class="part">${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td class="mono" style="font-size:12.5px;overflow-wrap:anywhere">${r[3]}</td></tr>`).join('');
+$('iv').innerHTML=IV.map(r=>`<div class="inv"><h3>${r[0]}</h3><p>${r[1]}</p></div>`).join('');
+$('kc').innerHTML=KC.map(r=>`<tr><td><code>${r[0]}</code></td><td class="num">${r[1]}</td><td>${r[2]}</td></tr>`).join('');
+$('ke').innerHTML=KE.map(r=>`<tr><td><code>${r[0]}</code></td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('');
+$('qq').innerHTML=QA.map(r=>`<details><summary>${r[0]}</summary><p>${r[1]}</p></details>`).join('');
+
+let sc='normal',st=0;
+const keys=Object.keys(S);
+$('tabs').innerHTML=keys.map(k=>`<button type="button" id="tab-${k}" data-k="${k}">${S[k].name}</button>`).join('');
+const svg=$('svg');
+const NODES={C:['Coordinator',.5,.2],D:['Disk',.86,.2],W1:['Worker 1',.17,.72],W2:['Worker 2',.5,.72],W3:['Worker 3',.83,.72]};
+let tokT=0,raf=0,paths=[];
+
+function geom(W,H){
+  const nw=Math.min(170,W*.27),nh=58,g={};
+  for(const k in NODES){const [,fx,fy]=NODES[k];let w=k==='D'?Math.min(130,W*.2):nw;let x=fx*W;if(k==='D')x=Math.min(W-w/2-8,x);g[k]={x,y:fy*H,w,h:nh}}
+  return g;
+}
+function edgePath(g,a,b,H){
+  const A=g[a],B=g[b];
+  if(a[0]==='W'&&b[0]==='W'){const y=A.y+A.h/2,drop=Math.max(18,Math.min(48,H-y-24));return {d:`M${A.x} ${y} Q${(A.x+B.x)/2} ${y+2*drop} ${B.x} ${y}`,mx:(A.x+B.x)/2,my:y+drop}}
+  if(a==='D'||b==='D'){const C=g.C,D=g.D,x1=C.x+C.w/2,x2=D.x-D.w/2;return {d:a==='D'?`M${x2} ${C.y} L${x1} ${C.y}`:`M${x1} ${C.y} L${x2} ${C.y}`,mx:(x1+x2)/2,my:C.y-C.h/2-16}}
+  const C=g.C,Wk=a==='C'?B:A,x1=C.x,y1=C.y+C.h/2,x2=Wk.x,y2=Wk.y-Wk.h/2;
+  return {d:a==='C'?`M${x1} ${y1} L${x2} ${y2}`:`M${x2} ${y2} L${x1} ${y1}`,x1,y1,x2,y2};
+}
+function pill(W,x,y,txt){
+  const w=txt.length*6.9+18,cx=Math.max(w/2+4,Math.min(W-w/2-4,x));
+  return `<rect class="pillbox" x="${cx-w/2}" y="${y-11}" width="${w}" height="22" rx="11"/><text class="pill" x="${cx}" y="${y+1}" text-anchor="middle" dominant-baseline="middle">${txt}</text>`;
+}
+function lines(n,k,sub,title){
+  const two=sub.includes(' · ')&&n.w<165,fs=n.w<120?11:12;
+  if(!two)return `<text class="t" x="${n.x}" y="${n.y-6}" text-anchor="middle">${title}</text><text class="s" x="${n.x}" y="${n.y+13}" text-anchor="middle" style="font-size:${fs}px">${sub}</text>`;
+  const [l1,l2]=sub.split(' · ');
+  return `<text class="t" x="${n.x}" y="${n.y-12}" text-anchor="middle">${title}</text><text class="s" x="${n.x}" y="${n.y+5}" text-anchor="middle" style="font-size:${fs}px">${l1}</text><text class="s" x="${n.x}" y="${n.y+19}" text-anchor="middle" style="font-size:${fs}px">${l2}</text>`;
+}
+function draw(){
+  const W=svg.clientWidth,H=svg.clientHeight;if(!W||!H)return;
+  const step=S[sc].steps[st],g=geom(W,H),on={};
+  (step.e||[]).forEach(e=>{on[[e[0],e[1]].sort().join('-')]=e});
+  const pairs=[['C','D'],['C','W1'],['C','W2'],['C','W3'],['W1','W2'],['W2','W3']];
+  if(on['W1-W3'])pairs.push(['W1','W3']);
+  let out='',labels='',cw=0;paths=[];
+  pairs.forEach((p,pi)=>{
+    const e=on[[...p].sort().join('-')],dir=e?[e[0],e[1]]:p,ep=edgePath(g,dir[0],dir[1],H);
+    out+=`<path class="edge${e?' on':''}" d="${ep.d}" id="ep${pi}"/>`;
+    if(!e)return;
+    paths.push('ep'+pi);
+    let mx=ep.mx,my=ep.my;
+    if(mx===undefined){const t=cw++%2?.64:.4;mx=ep.x1+(ep.x2-ep.x1)*t;my=ep.y1+(ep.y2-ep.y1)*t}
+    if(W>=420)labels+=pill(W,mx,my,e[2]);
+  });
+  for(const k in g){
+    const n=g[k],dead=(step.x||[]).includes(k),idle=(step.i||[]).includes(k),slow=(step.w||[]).includes(k);
+    let sub=k==='C'?(dead?'killed':(step.c||'')):k==='D'?'state · mr-out':((step.s||{})[k]||(dead?'killed':(step.e||[]).some(e=>e[0]===k||e[1]===k)?'busy':'idle'));
+    out+=`<g class="node${dead?' dead':''}${idle?' idle':''}"><rect x="${n.x-n.w/2}" y="${n.y-n.h/2}" width="${n.w}" height="${n.h}" rx="10"/>`+lines(n,k,sub,NODES[k][0]);
+    if(dead)out+=`<line class="cross" x1="${n.x+n.w/2-16}" y1="${n.y-n.h/2-8}" x2="${n.x+n.w/2}" y2="${n.y-n.h/2+8}"/><line class="cross" x1="${n.x+n.w/2}" y1="${n.y-n.h/2-8}" x2="${n.x+n.w/2-16}" y2="${n.y-n.h/2+8}"/>`;
+    if(slow)out+=`<rect class="badge" x="${n.x-30}" y="${n.y-n.h/2-11}" width="60" height="20" rx="10"/><text class="badget" x="${n.x}" y="${n.y-n.h/2}" text-anchor="middle" dominant-baseline="middle">slow 20 s</text>`;
+    out+='</g>';
+  }
+  svg.innerHTML=out+paths.map((p,i)=>`<circle class="tok" r="5" id="tk${i}"/>`).join('')+labels;
+}
+function anim(ts){
+  tokT=(ts/1400)%1;
+  paths.forEach((p,i)=>{const el=document.getElementById(p),c=document.getElementById('tk'+i);if(!el||!c)return;const L=el.getTotalLength(),pt=el.getPointAtLength(L*tokT);c.setAttribute('cx',pt.x);c.setAttribute('cy',pt.y)});
+  raf=requestAnimationFrame(anim);
+}
+function show(){
+  const s=S[sc],step=s.steps[st];
+  keys.forEach(k=>$('tab-'+k).setAttribute('aria-pressed',k===sc));
+  $('count').textContent=`${s.name} · step ${st+1} of ${s.steps.length}`;
+  $('st').textContent=step.t;
+  $('sd').innerHTML=step.d;
+  $('sc').innerHTML=(step.k||[]).map(k=>`<span class="chip">${k}</span>`).join('');
+  const l=$('sl');if(step.l){l.hidden=false;l.textContent=step.l}else{l.hidden=true}
+  $('prev').disabled=st===0;$('next').disabled=st===s.steps.length-1;
+  $('dots').innerHTML=s.steps.map((_,i)=>`<i class="${i===st?'on':''}"></i>`).join('');
+  try{localStorage.setItem('tour',sc+':'+st)}catch(e){}
+  if(location.hash!=='#'+sc&&(location.hash===''||location.hash.slice(1) in S))history.replaceState(null,'','#'+sc);
+  draw();
+}
+$('tabs').addEventListener('click',ev=>{const b=ev.target.closest('button');if(!b)return;sc=b.dataset.k;st=0;show()});
+$('prev').addEventListener('click',()=>{if(st>0){st--;show()}});
+$('next').addEventListener('click',()=>{if(st<S[sc].steps.length-1){st++;show()}});
+document.addEventListener('keydown',ev=>{if(ev.target.closest('input,textarea,summary'))return;if(ev.key==='ArrowRight')$('next').click();if(ev.key==='ArrowLeft')$('prev').click()});
+const ro=new ResizeObserver(draw);ro.observe(svg);
+window.addEventListener('hashchange',()=>{const k=location.hash.slice(1);if(k in S&&k!==sc){sc=k;st=0;show()}});
+const h=location.hash.slice(1);
+if(h in S){sc=h}else{try{const v=(localStorage.getItem('tour')||'').split(':');if(v[0]in S){sc=v[0];st=Math.min(+v[1]||0,S[sc].steps.length-1)}}catch(e){}}
+show();
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches)raf=requestAnimationFrame(anim);
+}
+</script>
+</body>
+</html>
