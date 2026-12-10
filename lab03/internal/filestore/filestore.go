@@ -1,9 +1,21 @@
 package filestore
 
 import (
+	"errors"
 	"log"
 	"os"
+	"path/filepath"
 )
+
+// ErrInvalidName is returned for a file name that is not a plain name.
+var ErrInvalidName = errors.New("invalid file name")
+
+// validName reports whether filename is a plain name that stays inside the
+// store's directory: no separator, not "." or "..", not empty.
+func validName(filename string) bool {
+	return filename != "" && filename != "." && filename != ".." &&
+		filename == filepath.Base(filename)
+}
 
 type FileStore struct {
 	dir   string
@@ -28,6 +40,9 @@ func (fs *FileStore) FileInformation() string {
 }
 
 func (fs *FileStore) storeFile(filename string, content []byte) error {
+	if !validName(filename) {
+		return ErrInvalidName
+	}
 	log.Printf("Storing file %s in directory %s", filename, fs.dir)
 	file, err := os.CreateTemp(fs.dir, filename+"-*")
 	if err != nil {
@@ -60,6 +75,9 @@ func (fs *FileStore) storeFile(filename string, content []byte) error {
 }
 
 func (fs *FileStore) getFile(filename string) ([]byte, error) {
+	if !validName(filename) {
+		return nil, ErrInvalidName
+	}
 	if _, exists := fs.files[filename]; !exists {
 		return nil, os.ErrNotExist
 	}

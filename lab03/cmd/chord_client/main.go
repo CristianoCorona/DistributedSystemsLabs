@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/rpc"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -173,13 +174,16 @@ func handleStoreFile(node *chord.Node, args []string) {
 		fmt.Println("Error reading file:", err)
 		return
 	}
-	successor, err := node.FindSuccessorIterative(chord.Hash(args[0]))
+	// The ring stores files by name, not by local path: "/tmp/a.txt" and
+	// "a.txt" are the same file for Lookup, which only gets a name.
+	filename := filepath.Base(args[0])
+	successor, err := node.FindSuccessorIterative(chord.Hash(filename))
 	if err != nil {
 		fmt.Println("Error finding successor:", err)
 		return
 	}
 	rpcArgs := filestore.StoreFileArgs{
-		Filename: args[0],
+		Filename: filename,
 		Content:  content,
 	}
 	reply := filestore.StoreFileReply{}
