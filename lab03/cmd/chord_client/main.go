@@ -51,7 +51,10 @@ func main() {
 		checkPredecessorInterval,
 		successorCount,
 	)
-	fs := filestore.NewFileStore("./filestore")
+	// One directory per node: several nodes started from the same directory
+	// (test.py, a local demo) must not see or overwrite each other's files.
+	storeDir := filepath.Join("filestore", address+"_"+strconv.Itoa(port))
+	fs := filestore.NewFileStore(storeDir)
 
 	rpcClose, err := startRPCServer(address+":"+strconv.Itoa(port), node, fs)
 	if err != nil {

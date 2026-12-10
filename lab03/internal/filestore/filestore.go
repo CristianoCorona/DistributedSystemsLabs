@@ -68,7 +68,7 @@ func (fs *FileStore) storeFile(filename string, content []byte) error {
 	log.Printf("Successfully wrote to temporary file: %s", file.Name())
 
 	file.Close()
-	err = os.Rename(file.Name(), fs.dir+"/"+filename)
+	err = os.Rename(file.Name(), filepath.Join(fs.dir, filename))
 	if err != nil {
 		log.Printf("Error renaming temporary file to final filename: %v", err)
 		return err
@@ -90,7 +90,7 @@ func (fs *FileStore) getFile(filename string) ([]byte, error) {
 	if !exists {
 		return nil, os.ErrNotExist
 	}
-	filePath := fs.dir + "/" + filename
+	filePath := filepath.Join(fs.dir, filename)
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return nil, err
 	}
