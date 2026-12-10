@@ -24,6 +24,14 @@ type GetPredecessorReply struct {
 	Predecessor *NodeRef
 }
 
+type GetNeighborsArgs struct {
+}
+
+type GetNeighborsReply struct {
+	Predecessor *NodeRef
+	Successors  []NodeRef
+}
+
 type NotifyArgs struct {
 	Node NodeRef
 }
@@ -68,6 +76,11 @@ func (n *NodeRPC) FindSuccessor(args *FindSuccessorArgs, reply *FindSuccessorRep
 
 func (n *NodeRPC) GetPredecessor(args *GetPredecessorArgs, reply *GetPredecessorReply) error {
 	reply.Predecessor = n.node.GetPredecessor()
+	return nil
+}
+
+func (n *NodeRPC) GetNeighbors(args *GetNeighborsArgs, reply *GetNeighborsReply) error {
+	reply.Predecessor, reply.Successors = n.node.Neighbors()
 	return nil
 }
 

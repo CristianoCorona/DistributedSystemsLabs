@@ -26,6 +26,7 @@ type Node struct {
 
 	Files map[string]string
 
+	nrSuccessors             int
 	currentFingerUpdateIndex int
 	stabilizeInterval        time.Duration
 	fixFingerInterval        time.Duration
@@ -48,7 +49,8 @@ func NewNode(address, port string, id *big.Int, stabilizeIntervalMs, fixFingerIn
 			AddressAndPort: addressAndPort,
 			ID:             id,
 		},
-		Successors:               make([]NodeRef, nrSuccessors),
+		Successors:               make([]NodeRef, 1, nrSuccessors),
+		nrSuccessors:             nrSuccessors,
 		Predecessor:              nil,
 		FingerTable:              make([]NodeRef, keySpaceNrBits+1),
 		Files:                    make(map[string]string),
@@ -74,7 +76,10 @@ func (n *Node) Create() (cleanup func(), err error) {
 	defer n.lock.Unlock()
 	log.Printf("Creating new Chord ring with node %s", n.Self.AddressAndPort)
 	n.Predecessor = nil
-	n.Successors[0] = n.Self
+	n.Successors = []NodeRef{n.Self}
+	for i := 1; i <= keySpaceNrBits; i++ {
+		n.FingerTable[i] = n.Self
+	}
 	cleanup = startRecurringTasks(n)
 	return cleanup, nil
 }
@@ -88,41 +93,57 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("joining via %s: %w", existingNode.AddressAndPort, err)
 	}
-	n.Successors[0] = *successor
+	n.Successors = []NodeRef{*successor}
 	cleanup = startRecurringTasks(n)
 	return cleanup, nil
 }
 
 func (n *Node) Stabilize() error {
 	n.lock.Lock()
-	successor := n.Successors[0]
+	successors := append([]NodeRef(nil), n.Successors...)
 	n.lock.Unlock()
-	args := GetPredecessorArgs{}
-	reply := GetPredecessorReply{}
-	err := Call(successor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
-	if err != nil {
-		return err
-	}
-	successorsPredecessor := reply.Predecessor
-	n.lock.Lock()
-	if n.Successors[0].ID.Cmp(successor.ID) != 0 {
-		n.lock.Unlock()
-		return nil // Successor has changed during the RPC call, so we abort this stabilization round
-	}
-	successor = n.Successors[0]
 
-	if successorsPredecessor != nil && inInterval(n.Self.ID, successor.ID, successorsPredecessor.ID, false) {
-		n.Successors[0] = *successorsPredecessor
-		successor = n.Successors[0]
+	successor, neighbors, found := firstLiveNode(successors)
+	if !found {
+		n.lock.Lock()
+		n.Successors = []NodeRef{n.Self}
+		n.lock.Unlock()
+		return fmt.Errorf("all %d successors are unreachable", len(successors))
 	}
+
+	if x := neighbors.Predecessor; x != nil && inInterval(n.Self.ID, successor.ID, x.ID, false) {
+		xNeighbors := GetNeighborsReply{}
+		if err := Call(x.AddressAndPort, "Node.GetNeighbors", &GetNeighborsArgs{}, &xNeighbors); err == nil {
+			successor, neighbors = *x, xNeighbors
+		}
+	}
+
+	newSuccessors := []NodeRef{successor}
+	for _, s := range neighbors.Successors {
+		if len(newSuccessors) == n.nrSuccessors || s.ID.Cmp(n.Self.ID) == 0 {
+			break
+		}
+		newSuccessors = append(newSuccessors, s)
+	}
+	n.lock.Lock()
+	n.Successors = newSuccessors
 	n.lock.Unlock()
+
 	notifyArgs := NotifyArgs{Node: n.Self}
 	notifyReply := NotifyReply{}
-	err = Call(successor.AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
-	if err != nil {
-		return err
+	return Call(successor.AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
+}
+
+func firstLiveNode(candidates []NodeRef) (NodeRef, GetNeighborsReply, bool) {
+	for _, candidate := range candidates {
+		reply := GetNeighborsReply{}
+		err := Call(candidate.AddressAndPort, "Node.GetNeighbors", &GetNeighborsArgs{}, &reply)
+		if err == nil {
+			return candidate, reply, true
+		}
+		log.Printf("Successor %s is unreachable: %v", candidate.AddressAndPort, err)
 	}
-	return nil
+	return NodeRef{}, GetNeighborsReply{}, false
 }
 
 func (n *Node) Notify(node NodeRef) error {
@@ -225,13 +246,25 @@ func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingN
 }
 
 func (n *Node) closestPrecedingNode(id *big.Int) NodeRef {
-	for i := keySpaceNrBits; i >= 1; i-- {
-		finger := n.FingerTable[i]
-		if finger.ID != nil && inInterval(n.Self.ID, id, finger.ID, false) {
-			return finger
+	var best *NodeRef
+	consider := func(candidate NodeRef) {
+		if candidate.ID == nil || !inInterval(n.Self.ID, id, candidate.ID, false) {
+			return
+		}
+		if best == nil || inInterval(best.ID, id, candidate.ID, false) {
+			best = &candidate
 		}
 	}
-	return n.Successors[0]
+	for i := keySpaceNrBits; i >= 1; i-- {
+		consider(n.FingerTable[i])
+	}
+	for _, successor := range n.Successors {
+		consider(successor)
+	}
+	if best == nil {
+		return n.Successors[0]
+	}
+	return *best
 }
 
 func Hash(addressAndPort string) *big.Int {
@@ -255,6 +288,17 @@ type State struct {
 	Successors  []NodeRef
 	Predecessor *NodeRef
 	FingerTable []NodeRef
+}
+
+func (n *Node) Neighbors() (*NodeRef, []NodeRef) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	var predecessor *NodeRef
+	if n.Predecessor != nil {
+		p := *n.Predecessor
+		predecessor = &p
+	}
+	return predecessor, append([]NodeRef(nil), n.Successors...)
 }
 
 func (n *Node) State() State {
