@@ -157,7 +157,7 @@ func handlePrintState(node *chord.Node, filestore *filestore.FileStore) {
 	}
 
 	fmt.Println("Finger Table:")
-	for i := 0; i < len(state.FingerTable); {
+	for i := 1; i < len(state.FingerTable); {
 		finger := state.FingerTable[i]
 		j := i + 1
 		for ; j < len(state.FingerTable); j++ {
