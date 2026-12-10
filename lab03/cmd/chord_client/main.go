@@ -91,24 +91,26 @@ func main() {
 			break
 		}
 		line := scanner.Text()
-		handleCommand(line, node, fs)
+		if quit := handleCommand(line, node, fs); quit {
+			break
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "Error reading from stdin:", err)
 	}
 }
 
-func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore) {
+func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore) (quit bool) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
-		return // empty or blank line: nothing to do
+		return false // empty or blank line: nothing to do
 	}
 	command, args := fields[0], fields[1:]
 	switch command {
 	case "Help", "help", "h":
 		handleHelp()
 	case "Quit", "quit", "q":
-		os.Exit(0)
+		return true
 	case "Lookup", "lookup", "lu":
 		handleLookup(node, args)
 	case "StoreFile", "storefile", "sf":
@@ -118,6 +120,7 @@ func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore
 	default:
 		fmt.Println("Unknown command. Type 'Help' for a list of commands.")
 	}
+	return false
 }
 
 func handlePrintState(node *chord.Node, filestore *filestore.FileStore) {
