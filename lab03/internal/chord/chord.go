@@ -87,7 +87,7 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	for {
 		args := FindSuccessorArgs{ID: n.Self.ID}
 		reply := FindSuccessorReply{}
-		err := call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply)
+		err := Call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply)
 		if err != nil {
 			return nil, err
 		}
@@ -110,7 +110,7 @@ func (n *Node) Stabilize() error {
 	n.lock.Unlock()
 	args := GetPredecessorArgs{}
 	reply := GetPredecessorReply{}
-	err := call(successor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
+	err := Call(successor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (n *Node) Stabilize() error {
 	n.lock.Unlock()
 	notifyArgs := NotifyArgs{Node: n.Self}
 	notifyReply := NotifyReply{}
-	err = call(successor.AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
+	err = Call(successor.AddressAndPort, "Node.Notify", &notifyArgs, &notifyReply)
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (n *Node) CheckPredecessor() error {
 	}
 	args := GetPredecessorArgs{}
 	reply := GetPredecessorReply{}
-	err := call(n.Predecessor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
+	err := Call(n.Predecessor.AddressAndPort, "Node.GetPredecessor", &args, &reply)
 	if err != nil {
 		n.Predecessor = nil
 	}
@@ -195,7 +195,7 @@ func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
 	for {
 		args := FindSuccessorArgs{ID: id}
 		reply := FindSuccessorReply{}
-		err = call(closestPrecedingNode.AddressAndPort, "Node.FindSuccessor", &args, &reply)
+		err = Call(closestPrecedingNode.AddressAndPort, "Node.FindSuccessor", &args, &reply)
 		if err != nil {
 			return nil, err
 		}

@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/chord"
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/filestore"
@@ -190,7 +189,7 @@ func handleStoreFile(node *chord.Node, args []string) {
 		Content:  content,
 	}
 	reply := filestore.StoreFileReply{}
-	err = call(successor.AddressAndPort, "FileStore.StoreFile", &rpcArgs, &reply)
+	err = chord.Call(successor.AddressAndPort, "FileStore.StoreFile", &rpcArgs, &reply)
 	if err != nil {
 		fmt.Println("Error storing file:", err)
 		return
@@ -212,7 +211,7 @@ func handleLookup(node *chord.Node, args []string) {
 		Filename: args[0],
 	}
 	reply := filestore.GetFileReply{}
-	err = call(successor.AddressAndPort, "FileStore.GetFile", &rpcArgs, &reply)
+	err = chord.Call(successor.AddressAndPort, "FileStore.GetFile", &rpcArgs, &reply)
 	if err != nil {
 		fmt.Println("Error looking up file:", err)
 		return
@@ -312,23 +311,6 @@ func setupLogging() (closeLog func()) {
 	return func() {
 		logFile.Close()
 	}
-}
-
-var rpcTimeout = 500 * time.Millisecond
-
-func call(addressAndPort string, method string, args interface{}, reply interface{}) error {
-	conn, err := net.DialTimeout("tcp", addressAndPort, rpcTimeout)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	client := rpc.NewClient(conn)
-	defer client.Close()
-	err = client.Call(method, args, reply)
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 func startRPCServer(address string, node *chord.Node, fs *filestore.FileStore) (func() error, error) {

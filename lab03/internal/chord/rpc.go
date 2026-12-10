@@ -37,7 +37,7 @@ type NodeRPC struct {
 
 const rpcTimeout = 500 * time.Millisecond
 
-func call(addressAndPort, method string, args, reply interface{}) error {
+func Call(addressAndPort, method string, args, reply interface{}) error {
 	conn, err := net.DialTimeout("tcp", addressAndPort, rpcTimeout)
 	if err != nil {
 		return fmt.Errorf("dialing %s for %s: %w", addressAndPort, method, err)
