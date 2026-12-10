@@ -26,7 +26,7 @@ func main() {
 
 	var address, joinAddress string
 	var port, joinPort, stabilizationInterval, fixFingerInterval, checkPredecessorInterval, successorCount int
-	var nodeID *big.Int = new(big.Int)
+	var nodeID *big.Int // stays nil without -i, so NewNode hashes "<ip>:<port>"
 
 	parseArguments(
 		&address,
@@ -37,7 +37,7 @@ func main() {
 		&fixFingerInterval,
 		&checkPredecessorInterval,
 		&successorCount,
-		nodeID,
+		&nodeID,
 	)
 
 	log.Printf("Starting Chord node at %s:%d", address, port)
@@ -234,7 +234,7 @@ func parseArguments(
 	fixFingerInterval *int,
 	checkPredecessorInterval *int,
 	successorCount *int,
-	nodeID *big.Int,
+	nodeID **big.Int,
 ) {
 	flag.StringVar(address, "a", "", "Address to listen on (ip address)")
 	flag.IntVar(port, "p", -1, "Port to listen on (port number)")
@@ -280,8 +280,14 @@ func parseArguments(
 		os.Exit(1)
 	}
 	if *id != "" {
-		*nodeID = *new(big.Int)
-		nodeID.SetString(*id, 16)
+		// -i is read as hexadecimal, the usual way to write a SHA-1 digest.
+		// 40 hex digits are 160 bits: a longer ID would not fit in the ring.
+		parsed, ok := new(big.Int).SetString(*id, 16)
+		if !ok || parsed.Sign() < 0 || len(strings.TrimLeft(*id, "0")) > 40 {
+			fmt.Println("-i <id> must be a hexadecimal number of at most 40 digits")
+			os.Exit(1)
+		}
+		*nodeID = parsed
 	}
 }
 
