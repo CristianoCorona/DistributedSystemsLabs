@@ -70,7 +70,9 @@ func main() {
 		}
 		cleanup, err := node.Join(joinNode)
 		if err != nil {
-			panic(err)
+			log.Printf("Join failed: %v", err)
+			fmt.Println("Join failed:", err)
+			return
 		}
 		defer cleanup()
 	} else {

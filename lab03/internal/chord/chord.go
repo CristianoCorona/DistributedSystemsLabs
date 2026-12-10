@@ -2,6 +2,8 @@ package chord
 
 import (
 	"crypto/sha1"
+	"errors"
+	"fmt"
 	"log"
 	"math/big"
 	"sync"
@@ -82,24 +84,11 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	log.Printf("Joining Chord ring via node %s", existingNode.AddressAndPort)
 	n.Predecessor = nil
 
-	closest := &existingNode
-	steps := 0
-	for {
-		args := FindSuccessorArgs{ID: n.Self.ID}
-		reply := FindSuccessorReply{}
-		err := Call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply)
-		if err != nil {
-			return nil, err
-		}
-		if reply.Successor != nil {
-			n.Successors[0] = *reply.Successor
-			break
-		}
-		closest = reply.ClosestPrecedingNode
-		if steps++; steps > maxSteps {
-			return nil, err
-		}
+	successor, err := findSuccessorFrom(existingNode, n.Self.ID)
+	if err != nil {
+		return nil, fmt.Errorf("joining via %s: %w", existingNode.AddressAndPort, err)
 	}
+	n.Successors[0] = *successor
 	cleanup = startRecurringTasks(n)
 	return cleanup, nil
 }
@@ -185,7 +174,6 @@ func (n *Node) CheckPredecessor() error {
 
 func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
 	log.Printf("FindSuccessorIterative called with ID %s on node %s (%s)", id.Text(16), n.Self.AddressAndPort, n.Self.ID.Text(16))
-	steps := 0
 	successor, closestPrecedingNode, err := n.FindSuccessor(id)
 	if err != nil {
 		return nil, err
@@ -193,23 +181,29 @@ func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
 	if successor != nil {
 		return successor, nil
 	}
-	for {
+	return findSuccessorFrom(*closestPrecedingNode, id)
+}
+
+var errTooManySteps = errors.New("lookup did not converge")
+
+func findSuccessorFrom(start NodeRef, id *big.Int) (*NodeRef, error) {
+	closest := start
+	for steps := 0; steps < maxSteps; steps++ {
 		args := FindSuccessorArgs{ID: id}
 		reply := FindSuccessorReply{}
-		err = Call(closestPrecedingNode.AddressAndPort, "Node.FindSuccessor", &args, &reply)
-		if err != nil {
+		if err := Call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply); err != nil {
 			return nil, err
 		}
-		successor = reply.Successor
-		closestPrecedingNode = reply.ClosestPrecedingNode
-		if successor != nil {
-			log.Printf("FindSuccessorIterative found successor %s (%s) for ID %s", successor.AddressAndPort, successor.ID.Text(16), id.Text(16))
-			return successor, nil
+		if reply.Successor != nil {
+			log.Printf("findSuccessorFrom found successor %s (%s) for ID %s", reply.Successor.AddressAndPort, reply.Successor.ID.Text(16), id.Text(16))
+			return reply.Successor, nil
 		}
-		if steps++; steps > maxSteps {
-			return nil, err
+		if reply.ClosestPrecedingNode == nil {
+			return nil, fmt.Errorf("%s returned neither a successor nor a next hop", closest.AddressAndPort)
 		}
+		closest = *reply.ClosestPrecedingNode
 	}
+	return nil, fmt.Errorf("%w after %d steps for ID %s", errTooManySteps, maxSteps, id.Text(16))
 }
 
 func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingNode *NodeRef, err error) {
@@ -231,7 +225,7 @@ func (n *Node) closestPrecedingNode(id *big.Int) (*NodeRef, error) {
 			return &finger, nil
 		}
 	}
-	return &n.Self, nil
+	return &n.Successors[0], nil
 }
 
 func Hash(addressAndPort string) *big.Int {
