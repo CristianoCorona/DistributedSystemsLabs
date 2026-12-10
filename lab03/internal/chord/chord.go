@@ -32,6 +32,8 @@ type Node struct {
 	fixFingerInterval        time.Duration
 	checkPredecessorInterval time.Duration
 
+	OnPredecessorNotify func(predecessor NodeRef)
+
 	lock sync.Mutex
 }
 
@@ -111,7 +113,7 @@ func (n *Node) Stabilize() error {
 		return fmt.Errorf("all %d successors are unreachable", len(successors))
 	}
 
-	if x := neighbors.Predecessor; x != nil && inInterval(n.Self.ID, successor.ID, x.ID, false) {
+	if x := neighbors.Predecessor; x != nil && InInterval(n.Self.ID, successor.ID, x.ID, false) {
 		xNeighbors := GetNeighborsReply{}
 		if err := Call(x.AddressAndPort, "Node.GetNeighbors", &GetNeighborsArgs{}, &xNeighbors); err == nil {
 			successor, neighbors = *x, xNeighbors
@@ -148,9 +150,15 @@ func firstLiveNode(candidates []NodeRef) (NodeRef, GetNeighborsReply, bool) {
 
 func (n *Node) Notify(node NodeRef) error {
 	n.lock.Lock()
-	defer n.lock.Unlock()
-	if n.Predecessor == nil || inInterval(n.Predecessor.ID, n.Self.ID, node.ID, false) {
+	if n.Predecessor == nil || InInterval(n.Predecessor.ID, n.Self.ID, node.ID, false) {
 		n.Predecessor = &node
+	}
+	isPredecessor := n.Predecessor.ID.Cmp(node.ID) == 0 && node.ID.Cmp(n.Self.ID) != 0
+	hook := n.OnPredecessorNotify
+	n.lock.Unlock()
+
+	if isPredecessor && hook != nil {
+		go hook(node)
 	}
 	return nil
 }
@@ -234,7 +242,7 @@ func findSuccessorFrom(start NodeRef, previous *NodeRef, id *big.Int, onDead fun
 			if !found {
 				return nil, fmt.Errorf("no live successor of %s: %w", previous.AddressAndPort, err)
 			}
-			if inInterval(previous.ID, next.ID, id, true) {
+			if InInterval(previous.ID, next.ID, id, true) {
 				return &next, nil
 			}
 			closest = next
@@ -267,7 +275,7 @@ func (n *Node) forgetNode(dead NodeRef) {
 func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingNode *NodeRef, err error) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
-	if inInterval(n.Self.ID, n.Successors[0].ID, id, true) {
+	if InInterval(n.Self.ID, n.Successors[0].ID, id, true) {
 		found := n.Successors[0]
 		return &found, nil, nil
 	}
@@ -278,10 +286,10 @@ func (n *Node) FindSuccessor(id *big.Int) (successor *NodeRef, closestPrecedingN
 func (n *Node) closestPrecedingNode(id *big.Int) NodeRef {
 	var best *NodeRef
 	consider := func(candidate NodeRef) {
-		if candidate.ID == nil || !inInterval(n.Self.ID, id, candidate.ID, false) {
+		if candidate.ID == nil || !InInterval(n.Self.ID, id, candidate.ID, false) {
 			return
 		}
-		if best == nil || inInterval(best.ID, id, candidate.ID, false) {
+		if best == nil || InInterval(best.ID, id, candidate.ID, false) {
 			best = &candidate
 		}
 	}
@@ -346,7 +354,7 @@ func (n *Node) State() State {
 	return state
 }
 
-func inInterval(start, end, id *big.Int, inclusiveEnd bool) bool {
+func InInterval(start, end, id *big.Int, inclusiveEnd bool) bool {
 	if end.Cmp(start) > 0 {
 		return (start.Cmp(id) < 0 && id.Cmp(end) < 0) || (inclusiveEnd && id.Cmp(end) == 0)
 	} else {

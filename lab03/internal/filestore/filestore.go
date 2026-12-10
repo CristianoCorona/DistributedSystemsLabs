@@ -2,10 +2,13 @@ package filestore
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/chord"
 )
 
 // ErrInvalidName is returned for a file name that is not a plain name.
@@ -22,6 +25,8 @@ type FileStore struct {
 	dir   string
 	mu    sync.Mutex
 	files map[string]struct{}
+
+	transferMu sync.Mutex
 }
 
 func NewFileStore(dir string) *FileStore {
@@ -99,4 +104,43 @@ func (fs *FileStore) getFile(filename string) ([]byte, error) {
 		return nil, err
 	}
 	return content, nil
+}
+
+func (fs *FileStore) removeFile(filename string) error {
+	fs.mu.Lock()
+	delete(fs.files, filename)
+	fs.mu.Unlock()
+	return os.Remove(filepath.Join(fs.dir, filename))
+}
+
+func (fs *FileStore) TransferTo(address string, shouldMove func(filename string) bool) (moved int, err error) {
+	if !fs.transferMu.TryLock() {
+		return 0, nil
+	}
+	defer fs.transferMu.Unlock()
+
+	fs.mu.Lock()
+	var toMove []string
+	for filename := range fs.files {
+		if shouldMove(filename) {
+			toMove = append(toMove, filename)
+		}
+	}
+	fs.mu.Unlock()
+
+	for _, filename := range toMove {
+		content, err := fs.getFile(filename)
+		if err != nil {
+			return moved, fmt.Errorf("reading %s: %w", filename, err)
+		}
+		args := StoreFileArgs{Filename: filename, Content: content}
+		if err := chord.Call(address, "FileStore.StoreFile", &args, &StoreFileReply{}); err != nil {
+			return moved, fmt.Errorf("sending %s to %s: %w", filename, address, err)
+		}
+		if err := fs.removeFile(filename); err != nil {
+			return moved, fmt.Errorf("removing %s after the transfer: %w", filename, err)
+		}
+		moved++
+	}
+	return moved, nil
 }

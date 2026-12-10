@@ -56,6 +56,15 @@ func main() {
 	storeDir := filepath.Join("filestore", address+"_"+strconv.Itoa(port))
 	fs := filestore.NewFileStore(storeDir)
 
+	node.OnPredecessorNotify = func(predecessor chord.NodeRef) {
+		moved, err := fs.TransferTo(predecessor.AddressAndPort, func(filename string) bool {
+			return !chord.InInterval(predecessor.ID, node.Self.ID, chord.Hash(filename), true)
+		})
+		if moved > 0 || err != nil {
+			log.Printf("Moved %d files to predecessor %s (error: %v)", moved, predecessor.AddressAndPort, err)
+		}
+	}
+
 	rpcClose, err := startRPCServer(address+":"+strconv.Itoa(port), node, fs)
 	if err != nil {
 		log.Printf("Starting RPC server: %v", err)
