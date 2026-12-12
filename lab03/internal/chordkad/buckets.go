@@ -164,8 +164,15 @@ func sortByXOR(refs []NodeRef, target *big.Int) {
 // them would only rediscover our closest nodes, which Stabilize already
 // gives us. So the round only goes down to one below the lowest non-empty
 // bucket, which costs about log2(N) refreshes per round instead of 160.
+//
+// To keep the comparison with Chord fair, a new round starts at most once
+// every 160 calls, like a full round of fix_fingers: both tables are then
+// refreshed completely every 160 * tff ms, and the remaining calls do
+// nothing. (Kademlia itself refreshes a bucket only if no lookup touched it
+// for an hour.)
 func (n *Node) Refresh() error {
 	n.lock.Lock()
+	n.refreshTicks++
 	lowest := keySpaceNrBits - 1
 	for i := range n.Buckets {
 		if len(n.Buckets[i]) > 0 {
@@ -173,10 +180,16 @@ func (n *Node) Refresh() error {
 			break
 		}
 	}
-	n.refreshIndex--
-	if n.refreshIndex < lowest-1 || n.refreshIndex < 0 {
-		n.refreshIndex = keySpaceNrBits - 1
+	if n.refreshIndex <= lowest-1 || n.refreshIndex <= 0 {
+		// The round is over: wait for the next one.
+		if n.refreshTicks < keySpaceNrBits {
+			n.lock.Unlock()
+			return nil
+		}
+		n.refreshTicks = 0
+		n.refreshIndex = keySpaceNrBits // decremented to 159 below
 	}
+	n.refreshIndex--
 	index := n.refreshIndex
 	target := randomIDInBucket(n.Self.ID, index)
 	local := n.localReplyLocked(target)

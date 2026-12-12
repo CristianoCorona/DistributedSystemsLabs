@@ -82,6 +82,7 @@ type Node struct {
 	options      LookupOptions
 
 	refreshIndex             int // the bucket Refresh refreshed last
+	refreshTicks             int // Refresh calls since the current round of buckets started
 	stabilizeInterval        time.Duration
 	refreshInterval          time.Duration // --tff: replaces fix_fingers
 	checkPredecessorInterval time.Duration
@@ -112,7 +113,7 @@ func NewNode(address, port string, id *big.Int, stabilizeIntervalMs, refreshInte
 		k:                        k,
 		alpha:                    alpha,
 		options:                  options,
-		refreshIndex:             keySpaceNrBits, // the first Refresh wraps to the top bucket
+		refreshIndex:             keySpaceNrBits, // the first Refresh decrements it to the top bucket, 159
 		stabilizeInterval:        time.Duration(stabilizeIntervalMs) * time.Millisecond,
 		refreshInterval:          time.Duration(refreshIntervalMs) * time.Millisecond,
 		checkPredecessorInterval: time.Duration(checkPredecessorIntervalMs) * time.Millisecond,
