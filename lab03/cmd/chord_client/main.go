@@ -27,10 +27,20 @@ import (
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/filestore"
 )
 
+// main only turns run's result into the exit status. os.Exit skips deferred
+// calls, so the real work lives in run, whose defers (closing the log, the
+// RPC server, the periodic tasks) all execute before we exit.
 func main() {
+	os.Exit(run())
+}
+
+// run starts the node and runs the command loop. It returns the process exit
+// status: 0 after Quit or EOF, 1 when the node could not start (RPC server,
+// join), so scripts can tell that the node is not running.
+func run() int {
 
 	// setupLogging() runs now and returns the function that closes the log;
-	// the second () is what defer calls when main returns.
+	// the second () is what defer calls when run returns.
 	defer setupLogging()()
 
 	log.Println("Parse command line arguments")
@@ -89,7 +99,7 @@ func main() {
 	rpcClose, err := startRPCServer(address+":"+strconv.Itoa(port), node, fs)
 	if err != nil {
 		log.Printf("Starting RPC server: %v", err)
-		return
+		return 1
 	}
 	defer func() {
 		if err := rpcClose(); err != nil {
@@ -106,10 +116,11 @@ func main() {
 		cleanup, err := node.Join(joinNode)
 		if err != nil {
 			// Exit (running the deferred cleanups) instead of panicking: a
-			// wrong --ja/--jp is a user error, not a bug.
+			// wrong --ja/--jp, or an -i already taken by another node, is a
+			// user error, not a bug.
 			log.Printf("Join failed: %v", err)
 			fmt.Println("Join failed:", err)
-			return
+			return 1
 		}
 		defer cleanup()
 	} else {
@@ -139,10 +150,11 @@ func main() {
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "Error reading from stdin:", err)
 	}
+	return 0
 }
 
 // handleCommand runs one command line and reports whether the user asked to
-// quit. Quit returns to main instead of calling os.Exit, so main's deferred
+// quit. Quit returns to run instead of calling os.Exit, so run's deferred
 // cleanups (tickers, RPC server, log file) run. Each command also has a
 // lower-case form and a short alias.
 func handleCommand(line string, node *chord.Node, filestore *filestore.FileStore) (quit bool) {
