@@ -51,10 +51,9 @@ type LookupOptions struct {
 	// uses them). The lookup then stops as soon as any responder can tell who
 	// owns the key, and the linear phase needs no RPC for its first node.
 	Piggyback bool
-	// BestStart: start the linear phase from the node that most closely
-	// precedes the key on the ring among all the nodes the Kademlia phase
-	// heard about, instead of from the XOR-closest one. The walk is then
-	// forward and short.
+	// BestStart: start the linear phase from the node nearest to the key on
+	// the ring (on either side) among all the nodes the Kademlia phase heard
+	// about, instead of from the XOR-closest one.
 	BestStart bool
 	// SuccessorJumps: in the linear phase, look at the whole successor list
 	// of a node and jump to its last entry, i.e. r nodes per step instead of 1.

@@ -241,14 +241,14 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 
 	// --- Phase 2: linear search on the ring ---
 	// Candidate starting points, best first: the XOR-closest node, or (with
-	// BestStart) the nodes that precede the key most closely on the ring.
+	// BestStart) the nodes nearest to the key on the ring, on either side.
 	// If a walk fails (a dead node it cannot get around), the next starting
 	// point is tried.
 	starts := answered
 	if options.BestStart {
 		starts = append([]*candidate(nil), answered...)
 		sort.SliceStable(starts, func(a, b int) bool {
-			return ringDistance(starts[a].ref.ID, key).Cmp(ringDistance(starts[b].ref.ID, key)) < 0
+			return ringGap(starts[a].ref.ID, key).Cmp(ringGap(starts[b].ref.ID, key)) < 0
 		})
 	}
 	for attempt := 0; attempt < 3 && attempt < len(starts); attempt++ {
@@ -402,6 +402,21 @@ func ownerIndex(node NodeRef, predecessor *NodeRef, successors []NodeRef, key *b
 		previous = successor
 	}
 	return ownerUnknown
+}
+
+// ringGap is the distance between a and b along the ring, the shorter way
+// round. BestStart uses it rather than "the closest node before the key":
+// the shortlist is made of nodes sharing a long prefix with the key, and
+// when the key sits at the start of such a prefix (e.g. 1000...) they can
+// all be after it, so the closest node before it can be far away (we
+// measured walks of 30 nodes). The nearest node on either side is always
+// close, and when it follows the key it is usually the owner itself.
+func ringGap(a, b *big.Int) *big.Int {
+	forward, backward := ringDistance(a, b), ringDistance(b, a)
+	if forward.Cmp(backward) < 0 {
+		return forward
+	}
+	return backward
 }
 
 // ringSize is 2^160.

@@ -634,9 +634,11 @@ func writeSummary(cfg config, rows []summaryRow) {
 	for _, r := range rows {
 		fmt.Fprintf(&b, "- %s N=%d: %s\n", r.impl, r.n, r.maintByMethod)
 	}
-	b.WriteString("\nFailures (lookups whose answer is the true live owner):\n\n")
-	for _, r := range rows {
-		fmt.Fprintf(&b, "- %s N=%d: %s\n", r.impl, r.n, strings.Join(r.failure, "; "))
+	if len(cfg.killFracs) > 0 {
+		b.WriteString("\nFailures (lookups whose answer is the true live owner):\n\n")
+		for _, r := range rows {
+			fmt.Fprintf(&b, "- %s N=%d: %s\n", r.impl, r.n, strings.Join(r.failure, "; "))
+		}
 	}
 	fmt.Print(b.String())
 	os.WriteFile(filepath.Join(cfg.outDir, "summary.md"), []byte(b.String()), 0o644)
