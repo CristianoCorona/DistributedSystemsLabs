@@ -85,27 +85,37 @@ func TestClosestLocked(t *testing.T) {
 	}
 }
 
-func TestOwnerFromNeighbors(t *testing.T) {
+func TestOwnerIndex(t *testing.T) {
 	node, pred := ref(20), ref(10)
 	succs := []NodeRef{ref(30), ref(40), ref(50)}
 	tests := []struct {
 		key       int64
 		wholeList bool
-		want      int64 // -1: undecided
+		want      int
 	}{
-		{15, false, 20}, // in (pred, node]
-		{20, false, 20}, // the node's own ID is its own key
-		{25, false, 30}, // in (node, successor]
-		{35, false, -1}, // beyond the first successor
-		{35, true, 40},  // ... but inside the list
-		{55, true, -1},  // beyond the whole list
-		{5, true, -1},   // before the predecessor
+		{15, false, ownerIsNode},  // in (pred, node]
+		{20, false, ownerIsNode},  // the node's own ID is its own key
+		{25, false, 0},            // in (node, successor]
+		{35, false, ownerUnknown}, // beyond the first successor
+		{35, true, 1},             // ... but inside the list
+		{55, true, ownerUnknown},  // beyond the whole list
+		{5, true, ownerUnknown},   // before the predecessor
 	}
 	for _, tt := range tests {
-		got := ownerFromNeighbors(node, &pred, succs, big.NewInt(tt.key), tt.wholeList)
-		if (got == nil) != (tt.want == -1) || (got != nil && got.ID.Int64() != tt.want) {
-			t.Errorf("key %d, wholeList %v: got %v, want %d", tt.key, tt.wholeList, got, tt.want)
+		if got := ownerIndex(node, &pred, succs, big.NewInt(tt.key), tt.wholeList); got != tt.want {
+			t.Errorf("key %d, wholeList %v: got %d, want %d", tt.key, tt.wholeList, got, tt.want)
 		}
+	}
+}
+
+func TestWalkFromList(t *testing.T) {
+	succs := []NodeRef{ref(30), ref(40), ref(50)}
+	w := walkFromList(ref(20), succs, 1)
+	if w.node.ID.Int64() != 40 || w.below.ID.Int64() != 30 || len(w.pending) != 1 || w.pending[0].ID.Int64() != 50 {
+		t.Fatalf("walkFromList(_, _, 1) = %+v", w)
+	}
+	if w := walkFromList(ref(20), succs, 0); w.below.ID.Int64() != 20 {
+		t.Fatalf("the first successor is preceded by the node itself, got %v", w.below)
 	}
 }
 

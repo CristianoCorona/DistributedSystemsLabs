@@ -131,15 +131,29 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 		return list
 	}
 
+	// With Piggyback, every answer also tells us the responder's ring
+	// neighbours, so the lookup can stop before the Kademlia phase converges:
+	//   - owner: a responder said "the key is in (my predecessor, me]". It
+	//     has just answered, so it is alive: this answer is final.
+	//   - hint: a responder said "the key belongs to my i-th successor". That
+	//     node may have died since, or a node may have joined just before
+	//     it, so the hint is only where the linear phase starts: the node
+	//     confirms with its own neighbours (one RPC), or is skipped if dead.
 	var owner *NodeRef
-	// absorb merges an answer into the shortlist and, with Piggyback, checks
-	// whether the responder's neighbours tell us the owner.
+	var hint *walkStart
 	absorb := func(reply *FindClosestReply) {
 		for _, ref := range reply.Closest {
 			add(ref)
 		}
-		if findOwner && options.Piggyback && owner == nil {
-			owner = ownerFromNeighbors(reply.Self, reply.Predecessor, reply.Successors, key, true)
+		if !findOwner || !options.Piggyback || owner != nil || hint != nil {
+			return
+		}
+		switch i := ownerIndex(reply.Self, reply.Predecessor, reply.Successors, key, true); {
+		case i == ownerIsNode:
+			found := reply.Self
+			owner = &found
+		case i >= 0:
+			hint = walkFromList(reply.Self, reply.Successors, i)
 		}
 	}
 
@@ -152,7 +166,7 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 	}
 
 	// --- Phase 1: Kademlia ---
-	for owner == nil {
+	for owner == nil && hint == nil {
 		// The alpha closest candidates not queried yet, among the k closest.
 		var batch []*candidate
 		for i, c := range sorted() {
@@ -199,10 +213,22 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 		}
 	}
 
+	if owner != nil || hint != nil {
+		result.stats.EarlyStop = true
+	}
 	if owner != nil {
 		result.owner = owner
-		result.stats.EarlyStop = true
 		return result, nil
+	}
+	var lastErr error
+	if hint != nil {
+		result.stats.LinearStart = hint.node
+		owner, err := linearSearch(self, *hint, key, options, &result)
+		if err == nil {
+			result.owner = owner
+			return result, nil
+		}
+		lastErr = err // fall back to the normal linear phase below
 	}
 	answered := sorted()
 	if len(answered) == 0 {
@@ -216,7 +242,8 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 	// --- Phase 2: linear search on the ring ---
 	// Candidate starting points, best first: the XOR-closest node, or (with
 	// BestStart) the nodes that precede the key most closely on the ring.
-	// If a walk meets a dead node, the next starting point is tried.
+	// If a walk fails (a dead node it cannot get around), the next starting
+	// point is tried.
 	starts := answered
 	if options.BestStart {
 		starts = append([]*candidate(nil), answered...)
@@ -224,19 +251,17 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 			return ringDistance(starts[a].ref.ID, key).Cmp(ringDistance(starts[b].ref.ID, key)) < 0
 		})
 	}
-	var lastErr error
 	for attempt := 0; attempt < 3 && attempt < len(starts); attempt++ {
-		start := starts[attempt]
-		if attempt == 0 {
-			result.stats.LinearStart = start.ref
+		start := walkStart{node: starts[attempt].ref}
+		if result.stats.LinearStart.ID == nil {
+			result.stats.LinearStart = start.node
 		}
 		// The start's neighbours are already known if it is us, or (with
 		// Piggyback) if it answered a FindClosest.
-		var known *FindClosestReply
-		if start.reply != nil && (options.Piggyback || start.ref.AddressAndPort == self.AddressAndPort) {
-			known = start.reply
+		if reply := starts[attempt].reply; reply != nil && (options.Piggyback || start.node.AddressAndPort == self.AddressAndPort) {
+			start.known = reply
 		}
-		owner, err := linearSearch(self, start.ref, known, key, options, &result)
+		owner, err := linearSearch(self, start, key, options, &result)
 		if err == nil {
 			result.owner = owner
 			return result, nil
@@ -246,16 +271,47 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 	return result, fmt.Errorf("linear phase failed: %w", lastErr)
 }
 
+// walkStart is where a linear search starts.
+type walkStart struct {
+	node  NodeRef
+	known *FindClosestReply // node's neighbours if already known (no RPC needed)
+	// When node was taken from another node's successor list: below is the
+	// node before it in that list, which precedes the key, and pending are
+	// the entries after it, tried in order if node turns out to be dead
+	// (Chord's rule: dead successors are skipped).
+	below   *NodeRef
+	pending []NodeRef
+}
+
+// walkFromList starts a walk at successors[i] of node, as decided by
+// ownerIndex.
+func walkFromList(node NodeRef, successors []NodeRef, i int) *walkStart {
+	below := node
+	if i > 0 {
+		below = successors[i-1]
+	}
+	return &walkStart{node: successors[i], below: &below, pending: append([]NodeRef(nil), successors[i+1:]...)}
+}
+
 // linearSearch walks the ring from start to the owner of key. At each node
-// it looks at the node's predecessor and successors (one GetNeighbors RPC,
-// unless known is given for the first node): if the key is in
-// (predecessor, node] the node owns it; if it is in (node, successor] the
-// successor owns it. Otherwise it moves one node in the direction of the key
-// (whichever way round the ring is shorter): to the predecessor, or to the
-// successor; with SuccessorJumps it checks the whole successor list and jumps
-// to its last entry, r nodes at a time.
-func linearSearch(self, start NodeRef, known *FindClosestReply, key *big.Int, options LookupOptions, result *lookupResult) (*NodeRef, error) {
-	current := start
+// it learns the node's predecessor and successors (one GetNeighbors RPC,
+// unless they are already known):
+//
+//   - key in (predecessor, node]: the node owns the key. Only a node that
+//     has just answered is ever returned, so the owner is alive and agrees.
+//   - key in (node, i-th successor] (only i = 0 without SuccessorJumps): go
+//     to that successor, which confirms at the next step.
+//   - otherwise move towards the key, whichever way round the ring is
+//     shorter: to the predecessor, or to the successor (with SuccessorJumps,
+//     to the last entry of the list: r nodes at a time).
+//
+// Dead nodes: a dead successor is skipped (the next entry of the list is
+// tried). A dead predecessor while walking back means that, until the ring
+// repairs, nobody live sits between the key and the current node, so the
+// current node is the owner (the one it will be after the repair).
+func linearSearch(self NodeRef, start walkStart, key *big.Int, options LookupOptions, result *lookupResult) (*NodeRef, error) {
+	current, known, below, pending := start.node, start.known, start.below, start.pending
+	var ownerIfBackFails *NodeRef // see "dead predecessor" above
 	for step := 0; step < maxSteps; step++ {
 		var predecessor *NodeRef
 		var successors []NodeRef
@@ -267,6 +323,13 @@ func linearSearch(self, start NodeRef, known *FindClosestReply, key *big.Int, op
 			result.stats.LinearRPCs++
 			if err := chord.Call(current.AddressAndPort, "Node.GetNeighbors", &GetNeighborsArgs{Sender: &self}, &reply); err != nil {
 				result.dead = append(result.dead, current)
+				switch {
+				case len(pending) > 0: // a dead successor: try the next one
+					current, pending = pending[0], pending[1:]
+					continue
+				case ownerIfBackFails != nil: // a dead predecessor
+					return ownerIfBackFails, nil
+				}
 				return nil, err
 			}
 			result.contacted = append(result.contacted, current)
@@ -275,32 +338,58 @@ func linearSearch(self, start NodeRef, known *FindClosestReply, key *big.Int, op
 		if len(successors) == 0 {
 			return nil, fmt.Errorf("%s has no successor", current.AddressAndPort)
 		}
-		if owner := ownerFromNeighbors(current, predecessor, successors, key, options.SuccessorJumps); owner != nil {
-			return owner, nil
+		// We reached current from below the key: if its predecessor is
+		// unknown (it just died and was cleared), current owns the key.
+		if predecessor == nil && below != nil && chord.InInterval(below.ID, current.ID, key, true) {
+			owner := current
+			return &owner, nil
+		}
+		i := ownerIndex(current, predecessor, successors, key, options.SuccessorJumps)
+		if i == ownerIsNode {
+			owner := current
+			return &owner, nil
+		}
+		ownerIfBackFails = nil
+		if i >= 0 {
+			next := walkFromList(current, successors, i)
+			current, below, pending = next.node, next.below, next.pending
+			continue
 		}
 		// Clockwise distance from current to the key, against the distance
 		// from the key back to current: go the shorter way.
 		forward := ringDistance(current.ID, key).Cmp(ringDistance(key, current.ID)) <= 0
 		switch {
 		case !forward && predecessor != nil:
-			current = *predecessor
+			if below != nil && chord.InInterval(below.ID, current.ID, key, true) {
+				owner := current
+				ownerIfBackFails = &owner
+			}
+			current, pending = *predecessor, nil
 		case options.SuccessorJumps:
-			current = successors[len(successors)-1]
+			last := len(successors) - 1
+			next := walkFromList(current, successors, last)
+			current, below, pending = next.node, next.below, nil
 		default:
-			current = successors[0]
+			next := walkFromList(current, successors, 0)
+			current, below, pending = next.node, next.below, nil
 		}
 	}
 	return nil, fmt.Errorf("linear phase did not reach the owner in %d steps", maxSteps)
 }
 
-// ownerFromNeighbors returns the owner of key if node's neighbourhood
-// decides it, nil otherwise: node itself if key is in (predecessor, node],
-// the successor whose interval contains the key if it is further on. With
-// wholeList false only the first successor is considered.
-func ownerFromNeighbors(node NodeRef, predecessor *NodeRef, successors []NodeRef, key *big.Int, wholeList bool) *NodeRef {
+// Results of ownerIndex besides a successor index.
+const (
+	ownerIsNode  = -1 // key in (predecessor, node]
+	ownerUnknown = -2 // the neighbourhood does not contain the key
+)
+
+// ownerIndex tells who owns key according to node's neighbourhood: the node
+// itself (ownerIsNode) if key is in (predecessor, node], successor i if key
+// is in (successor i-1, successor i], or ownerUnknown. With wholeList false
+// only the first successor is considered.
+func ownerIndex(node NodeRef, predecessor *NodeRef, successors []NodeRef, key *big.Int, wholeList bool) int {
 	if predecessor != nil && chord.InInterval(predecessor.ID, node.ID, key, true) {
-		owner := node
-		return &owner
+		return ownerIsNode
 	}
 	previous := node
 	for i, successor := range successors {
@@ -308,12 +397,11 @@ func ownerFromNeighbors(node NodeRef, predecessor *NodeRef, successors []NodeRef
 			break
 		}
 		if chord.InInterval(previous.ID, successor.ID, key, true) {
-			owner := successor
-			return &owner
+			return i
 		}
 		previous = successor
 	}
-	return nil
+	return ownerUnknown
 }
 
 // ringSize is 2^160.
