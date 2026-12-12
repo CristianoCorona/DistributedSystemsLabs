@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/chord"
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/filestore"
@@ -69,18 +70,48 @@ func main() {
 	storeDir := filepath.Join("filestore", address+"_"+strconv.Itoa(port))
 	fs := filestore.NewFileStore(storeDir)
 
-	// Key handover (Chord moves keys when a node joins, §IV.E.1): we own the
-	// keys in (predecessor, us]. When our predecessor notifies us, every file
-	// whose key is outside that interval belongs to the predecessor (it
-	// joined in between, or came back), so we send it there; otherwise a
-	// Lookup, which goes to the new owner, would not find it. Set before the
-	// RPC server starts, so the node never reads it while it is written.
+	// Replicas (bonus 3) go to our successor list, as the paper suggests
+	// (§V.A): those are the nodes that take over our keys, in order, if we
+	// die. Ourselves excluded: in a ring smaller than r+1 nodes the list
+	// can wrap around to us, and in a ring of one node it is only us.
+	fs.ReplicaTargets = func() []string {
+		_, successors := node.Neighbors()
+		var targets []string
+		for _, s := range successors {
+			if s.ID != nil && s.ID.Cmp(node.Self.ID) != 0 {
+				targets = append(targets, s.AddressAndPort)
+			}
+		}
+		return targets
+	}
+
+	// Runs every time our predecessor notifies us (every --ts ms). We own
+	// the keys in (predecessor, us], and the two steps below make the roles
+	// of the stored files agree with that interval:
+	//
+	//  1. Promotion: a replica whose key is now ours means that its owner,
+	//     a node between our old and our new predecessor, has died. We take
+	//     over as primary (and SyncReplicas re-creates its replicas).
+	//  2. Handover (Chord moves keys when a node joins, §IV.E.1): a primary
+	//     whose key is outside the interval belongs to the predecessor (it
+	//     joined in between, or came back), so we send it there; otherwise a
+	//     Lookup, which goes to the new owner, would not find it. Our copy is
+	//     demoted to replica, not deleted: we are the new owner's successor.
+	//
+	// Set before the RPC server starts, so the node never reads it while it
+	// is written.
 	node.OnPredecessorNotify = func(predecessor chord.NodeRef) {
+		owned := func(filename string) bool {
+			return chord.InInterval(predecessor.ID, node.Self.ID, chord.Hash(filename), true)
+		}
+		if promoted := fs.PromoteReplicas(owned); promoted > 0 {
+			log.Printf("Promoted %d replicas to primary (predecessor is now %s)", promoted, predecessor.AddressAndPort)
+		}
 		moved, err := fs.TransferTo(predecessor.AddressAndPort, func(filename string) bool {
-			return !chord.InInterval(predecessor.ID, node.Self.ID, chord.Hash(filename), true)
+			return !owned(filename)
 		})
 		if moved > 0 || err != nil {
-			log.Printf("Moved %d files to predecessor %s (error: %v)", moved, predecessor.AddressAndPort, err)
+			log.Printf("Handed %d files over to predecessor %s (error: %v)", moved, predecessor.AddressAndPort, err)
 		}
 	}
 
@@ -119,6 +150,10 @@ func main() {
 		}
 		defer cleanup()
 	}
+
+	// Periodic replication, at the stabilize rate: it follows the changes of
+	// the successor list that Stabilize finds.
+	defer fs.StartReplication(time.Duration(stabilizationInterval) * time.Millisecond)()
 
 	log.Println("Chord node started. Enter commands (type 'Help' for a list of commands).")
 
@@ -252,13 +287,14 @@ func handleStoreFile(node *chord.Node, args []string) {
 		fmt.Println("Error storing file:", err)
 		return
 	}
-	fmt.Println("File stored successfully on node", successor.AddressAndPort)
+	fmt.Printf("File stored successfully on node %s (replicated on %d successors)\n", successor.AddressAndPort, reply.Replicas)
 }
 
 // handleLookup finds the owner of the hash of a file name and fetches the
 // file from it. It prints the owner's ID, address and port, and the content,
-// as the assignment asks. A file stored on a node that has since died is
-// reported as an error: there are no replicas in the basic part.
+// as the assignment asks. If the owner has died, the lookup already returns
+// its successor, which serves the file from its replica (or from the primary
+// it promoted the replica to).
 func handleLookup(node *chord.Node, args []string) {
 	if len(args) == 0 {
 		fmt.Println("Usage: Lookup <filename>")
@@ -278,7 +314,11 @@ func handleLookup(node *chord.Node, args []string) {
 		fmt.Println("Error looking up file:", err)
 		return
 	}
-	fmt.Println("File content (stored on node " + successor.NodeInformation() + "):")
+	source := ""
+	if reply.FromReplica {
+		source = ", served from a replica"
+	}
+	fmt.Println("File content (stored on node " + successor.NodeInformation() + source + "):")
 	fmt.Println(string(reply.Content))
 }
 
