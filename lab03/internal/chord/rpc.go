@@ -73,7 +73,16 @@ type NodeRPC struct {
 // periodic task (or the user's Lookup) for the OS's TCP timeout, minutes.
 // 500 ms is plenty on a LAN or within one cloud region, and short enough that
 // failure detection keeps up with stabilize intervals of a second or so.
-const rpcTimeout = 500 * time.Millisecond
+// Nodes in different regions (round trips of 100-300 ms) need more: the
+// client's --rt flag changes it through SetRPCTimeout.
+var rpcTimeout = 500 * time.Millisecond
+
+// SetRPCTimeout changes the deadline of every later Call. It must be called
+// before the node starts (before the RPC server, Create or Join), because
+// rpcTimeout is read without a lock by every goroutine that sends an RPC.
+func SetRPCTimeout(timeout time.Duration) {
+	rpcTimeout = timeout
+}
 
 // Call invokes method on the node at addressAndPort and waits for the reply,
 // so that a remote operation looks like a local function call (the helper

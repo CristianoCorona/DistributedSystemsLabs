@@ -4,6 +4,13 @@
 //	chord -a 128.8.126.63 -p 4170 --ts 1000 --tff 300 --tcp 1000 -r 4
 //	chord -a 128.8.126.63 -p 4171 --ja 128.8.126.63 --jp 4170 --ts 1000 --tff 300 --tcp 1000 -r 4
 //
+// Two optional flags are for the cloud deployment (docs/cloud.md). -b is the
+// address the RPC server listens on, when it differs from -a, the address
+// the other nodes use to reach us: in a Docker container on EC2, -a is the
+// instance's private IP, which only the host has, so the container listens
+// on -b 0.0.0.0 and Docker forwards the published port to it. --rt is the
+// RPC timeout in milliseconds, to raise for nodes in different regions.
+//
 // This file only wires things together: the protocol is in internal/chord,
 // the storage in internal/filestore. stdout is kept for command output, so
 // all diagnostics go to chord_client.log in the current directory.
@@ -36,12 +43,13 @@ func main() {
 
 	log.Println("Parse command line arguments")
 
-	var address, joinAddress string
-	var port, joinPort, stabilizationInterval, fixFingerInterval, checkPredecessorInterval, successorCount int
+	var address, bindAddress, joinAddress string
+	var port, joinPort, stabilizationInterval, fixFingerInterval, checkPredecessorInterval, successorCount, rpcTimeout int
 	var nodeID *big.Int // stays nil without -i, so NewNode hashes "<ip>:<port>"
 
 	parseArguments(
 		&address,
+		&bindAddress,
 		&port,
 		&joinAddress,
 		&joinPort,
@@ -49,10 +57,14 @@ func main() {
 		&fixFingerInterval,
 		&checkPredecessorInterval,
 		&successorCount,
+		&rpcTimeout,
 		&nodeID,
 	)
 
-	log.Printf("Starting Chord node at %s:%d", address, port)
+	// Before anything sends an RPC: the timeout is read without a lock.
+	chord.SetRPCTimeout(time.Duration(rpcTimeout) * time.Millisecond)
+
+	log.Printf("Starting Chord node at %s:%d (listening on %s, RPC timeout %d ms)", address, port, bindAddress, rpcTimeout)
 
 	// The node is returned locked: incoming RPCs wait until Create or Join
 	// below has set its successor.
@@ -117,7 +129,9 @@ func main() {
 
 	// The server must run before Join: as soon as our successor learns
 	// about us, other nodes start sending us RPCs.
-	rpcClose, err := startRPCServer(address+":"+strconv.Itoa(port), node, fs)
+	// It listens on the bind address (-b, by default -a): the address we
+	// advertise to the ring is node.Self.AddressAndPort, set from -a above.
+	rpcClose, err := startRPCServer(net.JoinHostPort(bindAddress, strconv.Itoa(port)), node, fs)
 	if err != nil {
 		log.Printf("Starting RPC server: %v", err)
 		return
@@ -344,6 +358,7 @@ func printPrompt() {
 // markers: no valid port is -1, and every interval must be at least 1.
 func parseArguments(
 	address *string,
+	bindAddress *string,
 	port *int,
 	joinAddress *string,
 	joinPort *int,
@@ -351,9 +366,11 @@ func parseArguments(
 	fixFingerInterval *int,
 	checkPredecessorInterval *int,
 	successorCount *int,
+	rpcTimeout *int,
 	nodeID **big.Int, // a pointer to main's pointer: left nil unless -i is given
 ) {
-	flag.StringVar(address, "a", "", "Address to listen on (ip address)")
+	flag.StringVar(address, "a", "", "Address other nodes use to reach this node (ip address); also the listen address unless -b is given")
+	flag.StringVar(bindAddress, "b", "", "Address to listen on, if different from -a (e.g. 0.0.0.0 in a Docker container with a published port)")
 	flag.IntVar(port, "p", -1, "Port to listen on (port number)")
 	flag.StringVar(joinAddress, "ja", "", "Address of the existing node to join (ip address)")
 	flag.IntVar(joinPort, "jp", -1, "Port of the existing node to join (port number)")
@@ -361,12 +378,16 @@ func parseArguments(
 	flag.IntVar(fixFingerInterval, "tff", 0, "Time in milliseconds between fix finger runs [1, 60000]")
 	flag.IntVar(checkPredecessorInterval, "tcp", 0, "Time in milliseconds between check predecessor runs [1, 60000]")
 	flag.IntVar(successorCount, "r", 0, "Number of successors to maintain [1, 32]")
+	flag.IntVar(rpcTimeout, "rt", 500, "RPC timeout in milliseconds [1, 60000] (raise it for nodes in different regions)")
 	id := flag.String("i", "", "Node ID (optional, if not provided, it will be generated from the address and port)")
 	flag.Parse()
 
 	if *address == "" {
 		fmt.Println("-a <address> is required")
 		os.Exit(1)
+	}
+	if *bindAddress == "" {
+		*bindAddress = *address // the usual case: listen where we are reached
 	}
 	if *port == -1 {
 		fmt.Println("-p <port> is required")
@@ -394,6 +415,10 @@ func parseArguments(
 	}
 	if *successorCount < 1 || *successorCount > 32 {
 		fmt.Println("-r <count> must be in the range [1, 32]")
+		os.Exit(1)
+	}
+	if *rpcTimeout < 1 || *rpcTimeout > 60000 {
+		fmt.Println("-rt <timeout> must be in the range [1, 60000]")
 		os.Exit(1)
 	}
 	if *id != "" {
