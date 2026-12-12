@@ -82,6 +82,12 @@ const rpcTimeout = 500 * time.Millisecond
 // connection behind. It is exported because the client and the filestore
 // package use it too, so every RPC in the program has the same deadline.
 func Call(addressAndPort, method string, args, reply interface{}) error {
+	// Instrumentation for the measurement harness (see metrics.go): a no-op
+	// sleep in a normal run.
+	countRPC(method)
+	if d := simulatedLatency.Load(); d > 0 {
+		time.Sleep(time.Duration(d))
+	}
 	conn, err := net.DialTimeout("tcp", addressAndPort, rpcTimeout)
 	if err != nil {
 		return fmt.Errorf("dialing %s for %s: %w", addressAndPort, method, err)

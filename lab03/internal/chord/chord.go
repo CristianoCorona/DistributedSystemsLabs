@@ -152,7 +152,7 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	// previous and onDead are nil: there is no node to fall back to if
 	// existingNode is unreachable, and our finger table is still empty.
 	// FindSuccessorIterative cannot be used: it would take the lock we hold.
-	successor, err := findSuccessorFrom(existingNode, nil, n.Self.ID, nil)
+	successor, _, err := findSuccessorFrom(existingNode, nil, n.Self.ID, nil)
 	if err != nil {
 		return nil, fmt.Errorf("joining via %s: %w", existingNode.AddressAndPort, err)
 	}
@@ -349,13 +349,22 @@ func (n *Node) CheckPredecessor() error {
 // around. The first step is answered locally; the rest is findSuccessorFrom.
 // It must be called without the lock held.
 func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
+	successor, _, err := n.FindSuccessorCounted(id)
+	return successor, err
+}
+
+// FindSuccessorCounted is FindSuccessorIterative that also returns the number
+// of FindSuccessor RPCs the lookup made (the "hops", 0 when we own the answer
+// locally). The measurement harness uses it to compare Chord with the
+// Kademlia clone; RPCs made to route around dead nodes are not included.
+func (n *Node) FindSuccessorCounted(id *big.Int) (*NodeRef, int, error) {
 	log.Printf("FindSuccessorIterative called with ID %s on node %s (%s)", id.Text(16), n.Self.AddressAndPort, n.Self.ID.Text(16))
 	successor, closestPrecedingNode, err := n.FindSuccessor(id)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if successor != nil {
-		return successor, nil // id is between us and our successor
+		return successor, 0, nil // id is between us and our successor
 	}
 	// We are the "previous" node of the first hop, and dead nodes we meet
 	// are removed from our own finger table.
@@ -378,9 +387,10 @@ var errTooManySteps = errors.New("lookup did not converge")
 //
 // It is a plain function, not a method, because Join calls it while holding
 // the node's lock.
-func findSuccessorFrom(start NodeRef, previous *NodeRef, id *big.Int, onDead func(NodeRef)) (*NodeRef, error) {
+func findSuccessorFrom(start NodeRef, previous *NodeRef, id *big.Int, onDead func(NodeRef)) (_ *NodeRef, hops int, _ error) {
 	closest := start
 	for steps := 0; steps < maxSteps; steps++ {
+		hops = steps + 1 // this iteration's FindSuccessor RPC
 		args := FindSuccessorArgs{ID: id}
 		reply := FindSuccessorReply{}
 		if err := Call(closest.AddressAndPort, "Node.FindSuccessor", &args, &reply); err != nil {
@@ -388,35 +398,35 @@ func findSuccessorFrom(start NodeRef, previous *NodeRef, id *big.Int, onDead fun
 				onDead(closest)
 			}
 			if previous == nil {
-				return nil, err
+				return nil, hops, err
 			}
 			// Ask the previous hop for its successor list and continue
 			// from the first one that is alive.
 			neighbors := GetNeighborsReply{}
 			if err := Call(previous.AddressAndPort, "Node.GetNeighbors", &GetNeighborsArgs{}, &neighbors); err != nil {
-				return nil, err
+				return nil, hops, err
 			}
 			next, _, found := firstLiveNode(neighbors.Successors)
 			if !found {
-				return nil, fmt.Errorf("no live successor of %s: %w", previous.AddressAndPort, err)
+				return nil, hops, fmt.Errorf("no live successor of %s: %w", previous.AddressAndPort, err)
 			}
 			// If id falls between the previous hop and its first live
 			// successor, that successor owns id (the dead nodes in between
 			// no longer count).
 			if InInterval(previous.ID, next.ID, id, true) {
-				return &next, nil
+				return &next, hops, nil
 			}
 			closest = next
 			continue
 		}
 		if reply.Successor != nil {
 			log.Printf("findSuccessorFrom found successor %s (%s) for ID %s", reply.Successor.AddressAndPort, reply.Successor.ID.Text(16), id.Text(16))
-			return reply.Successor, nil
+			return reply.Successor, hops, nil
 		}
 		if reply.ClosestPrecedingNode == nil {
 			// Never sent by our own FindSuccessor; guards against a
 			// malformed reply that would make us dereference nil.
-			return nil, fmt.Errorf("%s returned neither a successor nor a next hop", closest.AddressAndPort)
+			return nil, hops, fmt.Errorf("%s returned neither a successor nor a next hop", closest.AddressAndPort)
 		}
 		hop := closest // a copy: previous must not change when closest does
 		previous = &hop
@@ -424,7 +434,7 @@ func findSuccessorFrom(start NodeRef, previous *NodeRef, id *big.Int, onDead fun
 	}
 	// An error, not (nil, nil): callers would otherwise dereference a nil
 	// successor (Join used to leave the node without a successor this way).
-	return nil, fmt.Errorf("%w after %d steps for ID %s", errTooManySteps, maxSteps, id.Text(16))
+	return nil, hops, fmt.Errorf("%w after %d steps for ID %s", errTooManySteps, maxSteps, id.Text(16))
 }
 
 // forgetNode removes a node that did not answer from the finger table, so
