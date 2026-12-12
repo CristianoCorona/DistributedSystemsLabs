@@ -159,6 +159,12 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("joining via %s: %w", existingNode.AddressAndPort, err)
 	}
+	// Same best-effort duplicate-ID check as chord.Join (see the comment
+	// there): the owner of our own ID must not already have that ID, unless
+	// it is this very node restarted at the same address.
+	if result.owner.ID.Cmp(n.Self.ID) == 0 && result.owner.AddressAndPort != n.Self.AddressAndPort {
+		return nil, fmt.Errorf("%w by %s (ID %s)", chord.ErrIDInUse, result.owner.AddressAndPort, n.Self.ID.Text(16))
+	}
 	n.Successors = []NodeRef{*result.owner}
 	// Full buckets are not an issue here: they are all empty.
 	for _, contact := range append(result.contacted, pingReply.Self) {
