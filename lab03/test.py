@@ -3,6 +3,10 @@ import time
 import os
 import sys
 
+# CLIENT selects the implementation under test: ./cmd/chord_client (default)
+# or ./cmd/chordkad_client, the Chord + Kademlia clone, which has the same
+# flags and commands. Example: CLIENT=./cmd/chordkad_client python3 test.py
+CLIENT = os.environ.get("CLIENT", "./cmd/chord_client")
 BINARY = "./chord"
 IP = "127.0.0.1"
 BASE_PORT = 5170
@@ -65,7 +69,7 @@ class ChordNodeProc:
 
 def run_tests():
     print("[1/5] Building binary...")
-    subprocess.run(["go", "build", "-o", BINARY, "./cmd/chord_client"], check=True)
+    subprocess.run(["go", "build", "-o", BINARY, CLIENT], check=True)
 
     test_file = "lab3_sample_payload.txt"
     expected_content = "Distributed hash tables are resilient!"
