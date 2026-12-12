@@ -27,17 +27,18 @@ func TestStoreGetRemove(t *testing.T) {
 	if err := fs.storeFile("a.txt", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
-	got, err := fs.getFile("a.txt")
+	got, _, err := fs.getFile("a.txt")
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("getFile = %q, %v", got, err)
 	}
 	if err := fs.removeFile("a.txt"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fs.getFile("a.txt"); err == nil {
+	if _, _, err := fs.getFile("a.txt"); err == nil {
 		t.Fatal("getFile after removeFile: want an error")
 	}
 	if err := fs.storeFile("../escape.txt", nil); !errors.Is(err, ErrInvalidName) {
 		t.Fatalf("storeFile with a path: got %v, want ErrInvalidName", err)
 	}
 }
+
