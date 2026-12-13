@@ -41,6 +41,9 @@ CLIENT=./cmd/chordkad_client python3 test.py   # the hybrid client
 python3 test.py                                # plain Chord
 ```
 
+What the tests cover, and how the benchmark checks every lookup against the true owner:
+[docs/testing.md](docs/testing.md).
+
 ## Measurements
 
 The harness starts the rings in one process and compares Chord with the clone (lookup steps,
