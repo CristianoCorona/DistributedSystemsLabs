@@ -2,7 +2,7 @@
 
 This branch, `Lab03-kademlia`, holds bonus 4: a clone of our Chord node that keeps Chord
 ownership and uses Kademlia routing (k-buckets, alpha parallel lookups, a final linear search
-on the ring), plus the harness that measures it against plain Chord. The design, the method,
+on the ring), plus a small benchmark of the hops per lookup against plain Chord. The design,
 the results and the answers to the three questions of the assignment are in
 [KADEMLIA.md](KADEMLIA.md).
 
@@ -23,7 +23,7 @@ cd lab03
 
 `chordkad_client` takes the same flags and commands as `chord_client`, plus `-k` (bucket size),
 `--alpha` (parallel queries per round) and `--improve` (the improvements of KADEMLIA.md, on by
-default; `--improve=false` gives the plain hybrid).
+default; `--improve=false` gives the naive hybrid).
 `Lookup` also prints the cost of the Kademlia phase and of the linear phase.
 
 ```sh
@@ -44,7 +44,7 @@ run from (`/tmp/demo-chordkad`).
 demo/demo.sh                  # 8 hybrid nodes
 IMPL=chord demo/demo.sh       # the same with plain Chord, to compare
 tmux kill-session -t demo-chordkad
-demo/bench-quick.sh           # Chord vs plain vs improved hybrid, 32 nodes, about 30 s
+demo/bench-quick.sh           # hops per lookup: Chord vs naive vs piggyback, 32 nodes, ~30 s
 ```
 
 Options (environment variables): `NODES`, `BASE_PORT` (default 4170), `JOIN_DELAY` (seconds
@@ -74,15 +74,13 @@ What the tests cover, and how the benchmark checks every lookup against the true
 
 ## Measurements
 
-The harness starts the rings in one process and compares Chord with the clone (lookup steps,
-latency, RPCs and memory, lookups after killing 10% and 25% of the nodes). The results used in
-KADEMLIA.md are already in [bench-results/](bench-results/); these commands regenerate them.
+The benchmark starts the rings in one process and counts the hops per lookup of Chord, the
+naive hybrid and the hybrid with piggyback (method and results in KADEMLIA.md). The results
+are already in [bench-results/](bench-results/); these commands regenerate them.
 
 ```sh
-go run ./cmd/bench -sizes 8,16,32,64,128 -out bench-results      # main run, about 25 min
-go run ./cmd/bench -sizes 64 -impls kad-plain,kad-pb,kad-bs,kad-sj,kad -kill "" -out bench-results/ablation
-go run ./cmd/bench -static -out bench-results                     # linear phase, under 1 s
-python3 cmd/bench/plot.py bench-results                           # charts, needs matplotlib
+go run ./cmd/bench                          # N = 8 … 128, 2–3 minutes
+python3 cmd/bench/plot.py bench-results     # the chart, needs matplotlib
 ```
 
-`go run ./cmd/bench -h` lists every option (ring sizes, RPC delay, k, alpha, intervals, seed).
+`go run ./cmd/bench -h` lists the options (ring sizes, lookups, RPC delay, k, alpha, seed).
