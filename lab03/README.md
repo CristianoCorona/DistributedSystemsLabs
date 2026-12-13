@@ -11,6 +11,10 @@ Our code lives in `internal/chord/` (the protocol and its RPCs), `internal/files
 files a node stores, with their primary or replica role) and `cmd/chord_client/` (the
 command line client).
 
+Assignment text: [`docs/assignment.md`](docs/assignment.md).
+Design decisions and their rationale: [`docs/design.md`](docs/design.md).
+Tests, mutation check and manual scenarios: [`docs/testing.md`](docs/testing.md).
+
 ## Build and run
 
 All commands run from `lab03`.
@@ -57,6 +61,38 @@ go vet ./...
 go test -race ./...     # unit tests: intervals, fingers, file names, replica roles, replication
 python3 test.py         # 8-node ring: StoreFile and Lookup, then kill the owner and look up again
 ```
+
+What each test covers, the mutation check and the manual scenarios for the demo (8 nodes in
+tmux, kill and restart): [`docs/testing.md`](docs/testing.md).
+
+## Requirements
+
+| Requirement | Status | Verified by |
+|---|---|---|
+| Flags `-a -p --ja --jp --ts --tff --tcp -r -i` with the ranges of the assignment | done | manual scenarios (invalid flags exit with status 1) |
+| ID = SHA-1 of `<ip>:<port>`, or `-i` | done | `test.py` (fixed `-i`), `PrintState` |
+| `create`: successor list and fingers point to the node itself | done | `PrintState` on a ring of one |
+| `join` as in §IV.E.1; a taken ID is refused | done | unit tests, `test.py` |
+| `stabilize`, `fix_fingers`, `check_predecessor` in their own goroutines, every `--ts`, `--tff`, `--tcp` ms | done | manual scenarios, `test.py` |
+| Successor list of `r` entries, dead successors skipped | done | `test.py` crash step, manual scenarios |
+| Iterative lookup; dead hops routed around | done | unit tests (next hop), `test.py`, manual scenarios |
+| `Lookup` prints the owner's ID, address, port and the file content | done | `test.py` |
+| `StoreFile` stores a local file on the owner of its name's key | done | `test.py` |
+| `PrintState`: own node and files, successors, fingers (equal entries as ranges) | done | manual scenarios |
+| Ring kept correct under joins and failures; stored files found unless the owner dies | done | `test.py`, manual scenarios |
+| Bonus 3: a file stays accessible while the ring is connected, despite failures | done (`r` + 1 copies on consecutive nodes) | unit tests, `test.py` crash step, manual scenarios (owner, and owner + successor, killed) |
+| Bonus 4: Chord + Kademlia, with measurements | done, on branch `Lab03-kademlia` | see that branch |
+| Bonus 5: Docker on EC2, nodes on different machines | done (4 instances, 2 nodes each) | `cloud/demo.sh` on 4 instances (2026-12-13), [`docs/cloud.md`](docs/cloud.md) |
+| At least 8 nodes on screen, started, killed and restarted one by one | done | `cloud/demo.sh`, local tmux in [`docs/testing.md`](docs/testing.md#eight-local-nodes-in-tmux) |
+
+## Known limitations
+
+- Right after an owner dies, a `Lookup` can still return it and fail, for about one
+  stabilize interval; the next one finds the file on the successor.
+- Replicas left on nodes that are no longer in the owner's successor list are never deleted.
+- No authentication or encryption: anyone who can reach a node's port can use it.
+
+More, with the reasons: [Known limits](docs/design.md#known-limits).
 
 ## Bonus 4: Chord + Kademlia
 
