@@ -156,10 +156,30 @@ func (n *Node) Join(existingNode NodeRef) (cleanup func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("joining via %s: %w", existingNode.AddressAndPort, err)
 	}
+	// Two nodes with the same ID would break the ring: both would claim the
+	// same keys, and since neither ID lies strictly after the other,
+	// Stabilize and Notify cannot order them, so lookups and the key
+	// handover would give different answers depending on who is asked. The lookup for our own ID
+	// returns the node that owns it, so if that node has exactly our ID, the
+	// ID is taken: refuse to join. This happens when the same -i is given
+	// twice (a SHA-1 collision of two addresses is not a practical concern).
+	// The same address is accepted: it is this very node restarted before
+	// the ring noticed it died, and its old entry will be replaced by us.
+	//
+	// The check is best effort: two nodes joining with the same ID at the
+	// same time both see the old owner, not each other, and both get in.
+	// Preventing that would need agreement between nodes, which Chord
+	// does not provide.
+	if successor.ID.Cmp(n.Self.ID) == 0 && successor.AddressAndPort != n.Self.AddressAndPort {
+		return nil, fmt.Errorf("%w by %s (ID %s)", ErrIDInUse, successor.AddressAndPort, n.Self.ID.Text(16))
+	}
 	n.Successors = []NodeRef{*successor}
 	cleanup = startRecurringTasks(n)
 	return cleanup, nil
 }
+
+// ErrIDInUse is wrapped by Join when another node already has our ID.
+var ErrIDInUse = errors.New("node ID already in use")
 
 // Stabilize is run every --ts ms (paper, Fig. 6 "stabilize", extended with
 // the successor list of §IV.E.3). It does four things:
