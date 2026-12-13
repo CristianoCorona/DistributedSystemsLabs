@@ -10,7 +10,7 @@ this file covers what is specific to bonus 4. The design and the results are in
 
 | Layer | Where | What it covers | Time |
 |---|---|---|---|
-| Unit tests | `internal/chordkad/*_test.go` | k-buckets (index, LRU policy, closest nodes), the linear phase helpers, ring distance, the duplicate-ID check of `Join` over real RPCs | ~1 s |
+| Unit tests | `internal/chordkad/*_test.go` | k-buckets (index, LRU policy, closest nodes), the linear phase helpers, ring distance, the duplicate-ID check of `Join` and a join on a ring still settling, over real RPCs | ~1 s |
 | Unit tests | `cmd/bench/static_test.go` | the two helpers of the static analysis | ~1 s |
 | End-to-end | `test.py` with `CLIENT=./cmd/chordkad_client` | 8 real hybrid processes: `StoreFile` and `Lookup` from another node | ~10 s |
 | Benchmark as oracle | `go run ./cmd/bench` | every lookup of the measurements is checked against the true owner | minutes |
@@ -45,6 +45,7 @@ ok  	github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/filestore	
 | The linear phase can start from any entry of a successor list, with the right "previous" node | `TestWalkFromList` |
 | The clockwise ring distance wraps past 2^160 | `TestRingDistanceWraps` |
 | `Join` with an ID already used by another address fails with `ErrIDInUse`; a free ID joins | `TestJoinRefusesDuplicateID` (chordkad) |
+| A join while the ring is still settling (a node whose successor list still points to itself but already has a predecessor) succeeds instead of looping in the linear phase | `TestJoinWhileRingIsSettling` |
 | The trie walk of the static analysis finds the XOR-closest ID, checked against brute force on 200 random sets | `TestXORClosest` |
 | The signed distance between two ring positions takes the shorter way round | `TestSignedRingGap` |
 

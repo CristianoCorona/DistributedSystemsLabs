@@ -152,6 +152,11 @@ func runLookup(self NodeRef, local *FindClosestReply, initial []NodeRef, key *bi
 		case i == ownerIsNode:
 			found := reply.Self
 			owner = &found
+		case i >= 0 && reply.Successors[i].AddressAndPort == reply.Self.AddressAndPort:
+			// The responder's successor list still points to itself (see
+			// selfSuccessor in linearSearch): it is the owner.
+			found := reply.Self
+			owner = &found
 		case i >= 0:
 			hint = walkFromList(reply.Self, reply.Successors, i)
 		}
@@ -312,6 +317,7 @@ func walkFromList(node NodeRef, successors []NodeRef, i int) *walkStart {
 func linearSearch(self NodeRef, start walkStart, key *big.Int, options LookupOptions, result *lookupResult) (*NodeRef, error) {
 	current, known, below, pending := start.node, start.known, start.below, start.pending
 	var ownerIfBackFails *NodeRef // see "dead predecessor" above
+	visited := map[string]bool{}  // nodes already passed, to stop a walk that loops
 	for step := 0; step < maxSteps; step++ {
 		var predecessor *NodeRef
 		var successors []NodeRef
@@ -350,6 +356,24 @@ func linearSearch(self NodeRef, start walkStart, key *big.Int, options LookupOpt
 			return &owner, nil
 		}
 		ownerIfBackFails = nil
+		if i >= 0 && successors[i].AddressAndPort == current.AddressAndPort {
+			// selfSuccessor: current's successor list still points to
+			// itself, which happens for a moment after a second node joins
+			// a ring of one (current has not run stabilize yet). Moving
+			// "to the successor" would visit current again forever. As
+			// Chord's find_successor would (the key is in (n, successor]
+			// with successor = n), current is the owner: stabilize fixes
+			// the ring right after, and the key handover moves any file.
+			owner := current
+			return &owner, nil
+		}
+		if visited[current.AddressAndPort] {
+			// Neighbour pointers that disagree (the ring is still
+			// settling) can send the walk back and forth; fail fast and
+			// let the caller try another start instead of looping.
+			return nil, fmt.Errorf("linear phase came back to %s", current.AddressAndPort)
+		}
+		visited[current.AddressAndPort] = true
 		if i >= 0 {
 			next := walkFromList(current, successors, i)
 			current, below, pending = next.node, next.below, next.pending
