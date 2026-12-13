@@ -375,7 +375,7 @@ func (n *Node) FindSuccessorIterative(id *big.Int) (*NodeRef, error) {
 
 // FindSuccessorCounted is FindSuccessorIterative that also returns the number
 // of FindSuccessor RPCs the lookup made (the "hops", 0 when we own the answer
-// locally). The measurement harness uses it to compare Chord with the
+// locally). The benchmark (cmd/bench) uses it to compare Chord with the
 // Kademlia clone; RPCs made to route around dead nodes are not included.
 func (n *Node) FindSuccessorCounted(id *big.Int) (*NodeRef, int, error) {
 	log.Printf("FindSuccessorIterative called with ID %s on node %s (%s)", id.Text(16), n.Self.AddressAndPort, n.Self.ID.Text(16))

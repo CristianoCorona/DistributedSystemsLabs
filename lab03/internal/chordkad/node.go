@@ -41,7 +41,7 @@ const keySpaceNrBits = 160
 // maxSteps bounds the linear phase of a lookup, as it bounds Chord's lookup.
 const maxSteps = 100
 
-// LookupOptions switches on the "simple additions" evaluated in the report.
+// LookupOptions switches on the "simple additions" described in KADEMLIA.md.
 // With all of them false, the lookup is the plain algorithm described by the
 // assignment: a Kademlia lookup to convergence, then a linear search that
 // moves one node at a time from the XOR-closest node.
@@ -260,7 +260,7 @@ func (n *Node) CheckPredecessor() error {
 	return nil
 }
 
-// State is a snapshot of the routing state, for PrintState and the harness.
+// State is a snapshot of the routing state, for PrintState and the benchmark.
 type State struct {
 	Self        NodeRef
 	Successors  []NodeRef

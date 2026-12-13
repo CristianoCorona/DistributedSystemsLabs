@@ -21,7 +21,7 @@ import (
 	"github.com/CristianoCorona/DistributedSystemsLabs/lab03/internal/chord"
 )
 
-// LookupStats describes one lookup, for the client and the harness.
+// LookupStats describes one lookup, for the client and the benchmark.
 type LookupStats struct {
 	Rounds       int  // Kademlia rounds: each is up to alpha RPCs in parallel
 	KademliaRPCs int  // FindClosest RPCs sent in the Kademlia phase
