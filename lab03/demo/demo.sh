@@ -48,7 +48,9 @@ pane_cmd() {
 }
 
 tmux kill-session -t "$SESSION" 2> /dev/null || true
-tmux new-session -d -s "$SESSION" -x 240 -y 60 "$(pane_cmd 0)"
+# Remember the first pane by its id (%N): "$SESSION:0.0" would break with a
+# tmux config that numbers windows or panes from 1 (base-index 1).
+FIRST_PANE=$(tmux new-session -d -P -F '#{pane_id}' -s "$SESSION" -x 240 -y 60 "$(pane_cmd 0)")
 tmux select-pane -t "$SESSION" -T "node 1: 127.0.0.1:$BASE_PORT (creates the ring)"
 for ((i = 1; i < NODES; i++)); do
 	sleep "${JOIN_DELAY:-2}" # let the ring absorb the previous join (stabilize runs every second)
@@ -59,5 +61,5 @@ done
 tmux set -t "$SESSION" pane-border-status top
 tmux set -t "$SESSION" pane-border-format " #{pane_title} "
 tmux set -t "$SESSION" mouse on # click a pane to type in it
-tmux select-pane -t "$SESSION:0.0"
+tmux select-pane -t "$FIRST_PANE"
 if [ -n "${NO_ATTACH:-}" ]; then echo "session $SESSION started (tmux attach -t $SESSION)"; elif [ -n "${TMUX:-}" ]; then tmux switch-client -t "$SESSION"; else tmux attach -t "$SESSION"; fi
