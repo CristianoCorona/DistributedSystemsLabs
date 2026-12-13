@@ -6,3 +6,4 @@ test the lab, and the design decisions behind it.
 
 - [Lab 01: Concurrent HTTP server](lab01/README.md)
 - [Lab 02: MapReduce](lab02/README.md)
+- [Lab 03: Chord](lab03/README.md)
