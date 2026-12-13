@@ -6,7 +6,8 @@
 #   cloud/demo.sh <public-ip-1> [<public-ip-2> ...]
 #
 # Pane 1 (instance 1, port 5000) creates the ring; the others join through it,
-# at its private IP, a few seconds apart. Every pane runs pane.sh over SSH:
+# at its private IP, a few seconds apart. Pane titles show the machine, the
+# private address and the node ID, as PrintState prints them. Every pane runs pane.sh over SSH:
 # Ctrl+C kills the node, Enter restarts it and it joins the ring again.
 # KEY is the SSH key (default ~/.ssh/labsuser.pem), NODES the number of panes
 # (default 8), CHORD_FLAGS extra flags for every node.
@@ -56,7 +57,13 @@ for ((i = 0; i < NODES; i++)); do
 		tmux split-window -t "$SESSION" "$pane_cmd"
 		tmux select-layout -t "$SESSION" tiled
 	fi
-	tmux select-pane -t "$SESSION" -T "node $((i + 1)): $host:$port"
+	# Pane title: what PrintState shows, so panes and finger tables match:
+	# machine number, advertised (private) address, and the first digits of
+	# the node ID, the SHA-1 of "<private-ip>:<port>" (PrintState drops the
+	# leading zeros of an ID, so an ID like 026b... shows there as 26b...).
+	private=${privates[i % ${#hosts[@]}]}
+	id=$(printf '%s' "$private:$port" | { sha1sum 2> /dev/null || shasum; } | cut -c1-8)
+	tmux select-pane -t "$SESSION" -T "node $((i + 1)) | machine $((i % ${#hosts[@]} + 1)) | $private:$port | id $id..."
 done
 tmux set -t "$SESSION" pane-border-status top
 tmux set -t "$SESSION" pane-border-format " #{pane_title} "
