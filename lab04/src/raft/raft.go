@@ -87,6 +87,12 @@ const (
 	leader
 )
 
+const (
+	electionTimeoutMinMs = 300
+	electionTimeoutMaxMs = 450
+	heartbeatIntervalMs  = 100
+)
+
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
@@ -172,6 +178,9 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.lastIncludedTerm = term
 	rf.snapshot = append([]byte(nil), snapshot...)
 	rf.log = append([]LogEntry{{Term: 0}}, rf.log[cut+1:]...)
+	if rf.lastApplied < index {
+		rf.lastApplied = index
+	}
 	rf.persist()
 }
 
@@ -295,7 +304,6 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if args.LeaderCommit > rf.commitIndex {
 		rf.commitIndex = min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries))
 	}
-	rf.persist() // TODO: is this unnecessary? if so remove
 	reply.Success = true
 }
 
@@ -453,8 +461,8 @@ func (rf *Raft) firstIndexForConflictingTerm(term int) int {
 }
 
 func (rf *Raft) resetElectionDeadline() {
-	ms := 300 + rand.Intn(151) // TODO: Make this two constants that can be changed in one place
-	rf.electionDeadline = time.Now().Add(time.Duration(ms) * time.Millisecond)
+	timeoutMs := electionTimeoutMinMs + rand.Intn(electionTimeoutMaxMs-electionTimeoutMinMs+1)
+	rf.electionDeadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 }
 
 func (rf *Raft) beginElection() {
@@ -616,10 +624,8 @@ func (rf *Raft) sendAppendEntriesTo(peer int) {
 			newNext = 1
 		}
 		rf.nextIndex[peer] = newNext
-		go rf.sendAppendEntriesTo(peer) // TODO: should we resend immediately or wait for the next heartbeat? The paper doesn't specify, but it seems like we should wait for the next heartbeat.
 	} else if reply.ConflictIndex > 0 {
 		rf.nextIndex[peer] = reply.ConflictIndex
-		go rf.sendAppendEntriesTo(peer) // TODO: should we resend immediately or wait for the next heartbeat? The paper doesn't specify, but it seems like we should wait for the next heartbeat.
 	}
 }
 
@@ -682,7 +688,7 @@ func (rf *Raft) ticker() {
 		now := time.Now()
 		if rf.role == leader {
 			if !now.Before(rf.nextHeartbeat) {
-				rf.nextHeartbeat = now.Add(100 * time.Millisecond) // TODO: Make this a constant that can be changed in one place
+				rf.nextHeartbeat = now.Add(time.Duration(heartbeatIntervalMs) * time.Millisecond)
 				rf.mu.Unlock()
 				rf.sendAppendEntriesToAll()
 			} else {
