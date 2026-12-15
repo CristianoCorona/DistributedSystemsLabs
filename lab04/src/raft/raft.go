@@ -61,19 +61,19 @@ type Raft struct {
 	persister *Persister          // Object to hold this peer's persisted state
 	me        int                 // this peer's index into peers[]
 	dead      int32               // set by Kill()
-	applyCh   chan ApplyMsg
+	applyCh   chan ApplyMsg       // channel to send ApplyMsg to service (or tester)
 
 	currentTerm int
 	votedFor    int
 	role        int
 	log         []LogEntry
-	commitIndex int
-	lastApplied int
+	commitIndex int // index of highest log entry known to be committed
+	lastApplied int // index of highest log entry applied to state machine by this peer
 
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
-	nextIndex        []int
-	matchIndex       []int
+	nextIndex        []int // for each peer, index of the next log entry to send to that peer (for leaders)
+	matchIndex       []int // for each peer, index of highest log entry known to be replicated on that peer (for leaders)
 
 	lastIncludedIndex int
 	lastIncludedTerm  int
@@ -195,10 +195,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 	if args.Term > rf.currentTerm {
-		rf.currentTerm = args.Term
-		rf.votedFor = -1
-		rf.role = follower
-		rf.persist()
+		rf.becomeFollowerNewTerm(args.Term)
 	}
 
 	myTerm := rf.lastLogTerm()
@@ -247,27 +244,23 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 	if args.Term > rf.currentTerm {
-		rf.currentTerm = args.Term
-		rf.votedFor = -1
-		rf.persist()
+		rf.becomeFollowerNewTerm(args.Term)
+		reply.Term = rf.currentTerm
 	}
 	rf.role = follower
 	rf.resetElectionDeadline()
 
 	if args.PrevLogIndex < rf.lastIncludedIndex {
 		reply.ConflictIndex = rf.lastIncludedIndex + 1
-		reply.Term = rf.currentTerm
 		return
 	}
 	if args.PrevLogIndex > rf.lastLogIndex() {
 		reply.ConflictIndex = rf.lastLogIndex() + 1
-		reply.Term = rf.currentTerm
 		return
 	}
 	if rf.termAt(args.PrevLogIndex) != args.PrevLogTerm {
 		reply.ConflictTerm = rf.termAt(args.PrevLogIndex)
-		reply.ConflictIndex = rf.firstIndexForTerm(reply.ConflictTerm)
-		reply.Term = rf.currentTerm
+		reply.ConflictIndex = rf.firstIndexForConflictingTerm(reply.ConflictTerm)
 		return
 	}
 
@@ -288,14 +281,10 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	}
 
 	if args.LeaderCommit > rf.commitIndex {
-		rf.commitIndex = args.LeaderCommit
-		if rf.commitIndex > rf.lastLogIndex() {
-			rf.commitIndex = rf.lastLogIndex()
-		}
+		rf.commitIndex = min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries))
 	}
-	rf.persist()
+	rf.persist() // TODO: is this unnecessary? if so remove
 	reply.Success = true
-	reply.Term = rf.currentTerm
 }
 
 func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
@@ -323,10 +312,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 		return
 	}
 	if args.Term > rf.currentTerm {
-		rf.currentTerm = args.Term
-		rf.votedFor = -1
-		rf.role = follower
-		rf.persist()
+		rf.becomeFollowerNewTerm(args.Term)
 	}
 	rf.role = follower
 	rf.resetElectionDeadline()
@@ -337,10 +323,10 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 		return
 	}
 
-	sendSnapshot := args.LastIncludedIndex > rf.lastApplied
+	shouldApplySnapshot := args.LastIncludedIndex > rf.lastApplied
 	suffix := []LogEntry{}
 	if args.LastIncludedIndex < rf.lastLogIndex() &&
-		args.LastIncludedIndex >= rf.lastIncludedIndex {
+		args.LastIncludedTerm == rf.termAt(args.LastIncludedIndex) {
 		start := args.LastIncludedIndex - rf.lastIncludedIndex + 1
 		if start < len(rf.log) {
 			suffix = append(suffix, rf.log[start:]...)
@@ -359,7 +345,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.persist()
 	rf.mu.Unlock()
 
-	if sendSnapshot {
+	if shouldApplySnapshot {
 		rf.applyCh <- ApplyMsg{
 			SnapshotValid: true,
 			Snapshot:      append([]byte(nil), args.Data...),
@@ -442,7 +428,7 @@ func (rf *Raft) termAt(index int) int {
 	return rf.log[pos].Term
 }
 
-func (rf *Raft) firstIndexForTerm(term int) int {
+func (rf *Raft) firstIndexForConflictingTerm(term int) int {
 	if term == rf.lastIncludedTerm {
 		return rf.lastIncludedIndex
 	}
@@ -455,7 +441,7 @@ func (rf *Raft) firstIndexForTerm(term int) int {
 }
 
 func (rf *Raft) resetElectionDeadline() {
-	ms := 300 + rand.Intn(151)
+	ms := 300 + rand.Intn(151) // TODO: Make this two constants that can be changed in one place
 	rf.electionDeadline = time.Now().Add(time.Duration(ms) * time.Millisecond)
 }
 
@@ -614,17 +600,14 @@ func (rf *Raft) sendAppendEntriesTo(peer int) {
 				break
 			}
 		}
-		if reply.ConflictIndex > 0 && reply.ConflictTerm == 0 {
-			newNext = reply.ConflictIndex
-		}
 		if newNext < 1 {
 			newNext = 1
 		}
 		rf.nextIndex[peer] = newNext
-		go rf.sendAppendEntriesTo(peer)
+		go rf.sendAppendEntriesTo(peer) // TODO: should we resend immediately or wait for the next heartbeat? The paper doesn't specify, but it seems like we should wait for the next heartbeat.
 	} else if reply.ConflictIndex > 0 {
 		rf.nextIndex[peer] = reply.ConflictIndex
-		go rf.sendAppendEntriesTo(peer)
+		go rf.sendAppendEntriesTo(peer) // TODO: should we resend immediately or wait for the next heartbeat? The paper doesn't specify, but it seems like we should wait for the next heartbeat.
 	}
 }
 
@@ -645,6 +628,14 @@ func (rf *Raft) advanceCommitIndex() {
 			break
 		}
 	}
+}
+
+// Caller must hold rf.mu.
+func (rf *Raft) becomeFollowerNewTerm(term int) {
+	rf.role = follower
+	rf.currentTerm = term
+	rf.votedFor = -1
+	rf.persist()
 }
 
 func (rf *Raft) applier() {
@@ -679,7 +670,7 @@ func (rf *Raft) ticker() {
 		now := time.Now()
 		if rf.role == leader {
 			if !now.Before(rf.nextHeartbeat) {
-				rf.nextHeartbeat = now.Add(100 * time.Millisecond)
+				rf.nextHeartbeat = now.Add(100 * time.Millisecond) // TODO: Make this a constant that can be changed in one place
 				rf.mu.Unlock()
 				rf.sendAppendEntriesToAll()
 			} else {
@@ -720,6 +711,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+	// start applier goroutine to apply committed log entries
 	go rf.applier()
 	return rf
 }
