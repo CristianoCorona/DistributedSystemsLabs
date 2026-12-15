@@ -659,8 +659,8 @@ func (rf *Raft) applier() {
 			}
 		} else {
 			rf.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
