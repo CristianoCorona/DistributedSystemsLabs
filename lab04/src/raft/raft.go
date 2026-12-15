@@ -19,6 +19,7 @@ package raft
 
 import (
 	"bytes"
+	"log"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -118,6 +119,7 @@ func (rf *Raft) readPersist(data []byte) {
 		rf.log = []LogEntry{{Term: 0}}
 		rf.votedFor = -1
 		rf.lastIncludedIndex = 0
+		rf.lastIncludedTerm = 0
 		rf.commitIndex = 0
 		rf.lastApplied = 0
 		rf.snapshot = rf.persister.ReadSnapshot()
@@ -127,23 +129,23 @@ func (rf *Raft) readPersist(data []byte) {
 	r := bytes.NewBuffer(data)
 	d := labgob.NewDecoder(r)
 	var term, voted, snapshotIndex, snapshotTerm int
-	var log []LogEntry
+	var raftLog []LogEntry
 	if d.Decode(&term) != nil ||
 		d.Decode(&voted) != nil ||
 		d.Decode(&snapshotIndex) != nil ||
 		d.Decode(&snapshotTerm) != nil ||
-		d.Decode(&log) != nil {
-		return
+		d.Decode(&raftLog) != nil {
+		log.Fatalf("failed to decode persisted state: %v", data)
 	}
 	rf.currentTerm = term
 	rf.votedFor = voted
 	rf.lastIncludedIndex = snapshotIndex
 	rf.lastIncludedTerm = snapshotTerm
 	rf.snapshot = rf.persister.ReadSnapshot()
-	if len(log) == 0 {
-		log = []LogEntry{{Term: 0}}
+	if len(raftLog) == 0 {
+		raftLog = []LogEntry{{Term: 0}}
 	}
-	rf.log = log
+	rf.log = raftLog
 	rf.commitIndex = snapshotIndex
 	rf.lastApplied = snapshotIndex
 	rf.role = follower
@@ -189,9 +191,9 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	reply.Term = rf.currentTerm
 	reply.VoteGranted = false
 	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
 		return
 	}
 	if args.Term > rf.currentTerm {
@@ -200,9 +202,9 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 	myTerm := rf.lastLogTerm()
 	myIndex := rf.lastLogIndex()
-	upToDate := args.LastLogTerm > myTerm ||
+	isUpToDate := args.LastLogTerm > myTerm ||
 		(args.LastLogTerm == myTerm && args.LastLogIndex >= myIndex)
-	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) && upToDate {
+	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) && isUpToDate {
 		rf.votedFor = args.CandidateId
 		rf.role = follower
 		rf.resetElectionDeadline()
@@ -250,14 +252,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.role = follower
 	rf.resetElectionDeadline()
 
+	// If the PrevLogIndex required to append the entries has been compacted away,
+	// we cannot append the entries. We notify the leader that we want entries
+	// starting from the last included index + 1, i.e. right after the snapshot.
 	if args.PrevLogIndex < rf.lastIncludedIndex {
 		reply.ConflictIndex = rf.lastIncludedIndex + 1
 		return
 	}
+	// If the PrevLogIndex is greater than our last log index, we cannot append the
+	// entries, since we are missing entries. We notify the leader that we want
+	// entries starting from our last log index + 1.
 	if args.PrevLogIndex > rf.lastLogIndex() {
 		reply.ConflictIndex = rf.lastLogIndex() + 1
 		return
 	}
+	// If the term at PrevLogIndex does not match the PrevLogTerm, we cannot append the
+	// entries, because the entry stored at that index is not consitent with the leader.
+	// We notify the leader of the conflicting term and the first index of that term,
+	// so that the leader can determine which entries to send to fix the inconsistency.
 	if rf.termAt(args.PrevLogIndex) != args.PrevLogTerm {
 		reply.ConflictTerm = rf.termAt(args.PrevLogIndex)
 		reply.ConflictIndex = rf.firstIndexForConflictingTerm(reply.ConflictTerm)
@@ -327,9 +339,9 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	suffix := []LogEntry{}
 	if args.LastIncludedIndex < rf.lastLogIndex() &&
 		args.LastIncludedTerm == rf.termAt(args.LastIncludedIndex) {
-		start := args.LastIncludedIndex - rf.lastIncludedIndex + 1
-		if start < len(rf.log) {
-			suffix = append(suffix, rf.log[start:]...)
+		suffixStart := args.LastIncludedIndex - rf.lastIncludedIndex + 1
+		if suffixStart < len(rf.log) {
+			suffix = append(suffix, rf.log[suffixStart:]...)
 		}
 	}
 	rf.lastIncludedIndex = args.LastIncludedIndex
