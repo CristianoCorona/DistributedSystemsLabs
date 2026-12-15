@@ -1,0 +1,22 @@
+services:
+  initial_chord_client:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      CHORD_ARGS: "-a initial_chord_client -p 5000 -ts 1000 -tff 300 -tcp 1000 -r 3"
+    stdin_open: true
+    tty: true
+  
+  chord_client:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - sh
+      - -c
+      - exec ./chord_client -a "$(hostname -i)" -p 5000 -ja initial_chord_client -jp 5000 -ts 1000 -tff 300 -tcp 1000 -r 3
+    depends_on:
+      - initial_chord_client
+    stdin_open: true
+    tty: true
